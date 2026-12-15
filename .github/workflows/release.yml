@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify, vet, and test
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race -shuffle=on ./...
+
+  release:
+    name: Build & Publish Release
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Cross-compile blobl binaries
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+            "windows arm64"
+          )
+
+          for target in "${targets[@]}"; do
+            read -r goos goarch <<< "$target"
+            bin="blobl"
+            if [ "$goos" = "windows" ]; then
+              bin="blobl.exe"
+            fi
+
+            staging="dist/stage_${goos}_${goarch}"
+            mkdir -p "$staging"
+
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags="-s -w" -o "$staging/$bin" ./cmd/blobl
+            cp LICENSE README.md "$staging/"
+
+            archive_base="blobl_${TAG}_${goos}_${goarch}"
+            if [ "$goos" = "windows" ]; then
+              (cd "$staging" && zip -q "../${archive_base}.zip" "$bin" LICENSE README.md)
+            else
+              tar -C "$staging" -czf "dist/${archive_base}.tar.gz" "$bin" LICENSE README.md
+            fi
+
+            rm -rf "$staging"
+          done
+
+          (cd dist && sha256sum blobl_* > checksums.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=(--generate-notes --title "$TAG")
+          if [[ "$TAG" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/* "${flags[@]}"

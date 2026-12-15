@@ -32,8 +32,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/gosolu/bloblang/internal/value"
 	"github.com/gosolu/bloblang/internal/redact"
+	"github.com/gosolu/bloblang/internal/value"
 )
 
 var _ = registerSimpleMethod(
