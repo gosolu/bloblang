@@ -1,6 +1,6 @@
 module github.com/gosolu/bloblang
 
-go 1.27.4
+go 1.26.0
 
 require (
 	github.com/Jeffail/gabs/v2 v2.7.0
