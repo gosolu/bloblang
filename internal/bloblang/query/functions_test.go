@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gofrs/uuid/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -251,8 +250,9 @@ func TestUUIDV7Function(t *testing.T) {
 	res, err := e.Exec(FunctionContext{})
 	require.NoError(t, err)
 	require.IsType(t, "", res)
-	u7 := uuid.FromStringOrNil(res.(string))
-	assert.Equal(t, u7.Version(), byte(7))
+	u7, err := parseUUID(res.(string))
+	require.NoError(t, err)
+	assert.Equal(t, u7.version(), byte(7))
 }
 
 func TestUUIDV7FunctionAtTime(t *testing.T) {
@@ -263,10 +263,9 @@ func TestUUIDV7FunctionAtTime(t *testing.T) {
 	res, err := e.Exec(FunctionContext{})
 	require.NoError(t, err)
 	require.IsType(t, "", res)
-	u7 := uuid.FromStringOrNil(res.(string))
-	u7ts, err := uuid.TimestampFromV7(u7)
+	u7, err := parseUUID(res.(string))
 	require.NoError(t, err)
-	actual, err := u7ts.Time()
+	actual, err := uuidV7Timestamp(u7)
 	require.NoError(t, err)
 	assert.Equal(t, ts.Truncate(time.Millisecond), actual, "expected: %s, got: %s", ts, actual)
 }

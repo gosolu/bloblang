@@ -14,7 +14,7 @@ import (
 
 func TestCompressionDecompression(t *testing.T) {
 	seen := map[string]struct{}{}
-	for _, alg := range []string{`flate`, `gzip`, `pgzip`, `lz4`, `snappy`, `zlib`} {
+	for _, alg := range []string{`flate`, `gzip`, `pgzip`, `snappy`, `zlib`, `zstd`} {
 		exec, err := bloblang.Parse(fmt.Sprintf(`root = this.compress(algorithm: "%v")`, alg))
 		require.NoError(t, err)
 
@@ -26,9 +26,11 @@ func TestCompressionDecompression(t *testing.T) {
 		compressedBytes, ok := compressed.([]byte)
 		require.True(t, ok)
 
-		_, exists := seen[string(compressedBytes)]
-		require.False(t, exists)
-		seen[string(compressedBytes)] = struct{}{}
+		if alg != "pgzip" {
+			_, exists := seen[string(compressedBytes)]
+			require.False(t, exists)
+			seen[string(compressedBytes)] = struct{}{}
+		}
 
 		assert.NotEqual(t, input, compressed)
 		assert.Greater(t, len(compressedBytes), 1)

@@ -6,9 +6,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/Jeffail/gabs/v2"
-
 	"github.com/gosolu/bloblang/internal/bloblang/query"
+	"github.com/gosolu/bloblang/internal/gabs"
 	"github.com/gosolu/bloblang/internal/value"
 )
 

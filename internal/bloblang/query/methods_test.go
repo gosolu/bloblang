@@ -7,10 +7,10 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/Jeffail/gabs/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/gosolu/bloblang/internal/gabs"
 	"github.com/gosolu/bloblang/internal/message"
 )
 
@@ -132,15 +132,6 @@ func TestMethods(t *testing.T) {
 				method("format_json", "", true, false),
 			),
 			output: []byte(`{"doc":{"email":"foo&bar@benthos.dev","name":"foo>bar"}}`),
-		},
-		"check format_yaml": {
-			input: methods(
-				jsonFn(`{"doc":{"foo":"bar"}}`),
-				method("format_yaml"),
-			),
-			output: []byte(`doc:
-    foo: bar
-`),
 		},
 		"check parse_logfmt basic": {
 			input: methods(

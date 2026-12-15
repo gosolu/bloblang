@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Jeffail/gabs/v2"
+	"github.com/gosolu/bloblang/internal/gabs"
 
 	"github.com/gosolu/bloblang/internal/bloblang/mapping"
 	"github.com/gosolu/bloblang/internal/bloblang/query"

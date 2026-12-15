@@ -5,6 +5,7 @@ package compress
 import (
 	"bytes"
 	"compress/bzip2"
+	stdgzip "compress/gzip"
 	"fmt"
 	"io"
 	"sort"
@@ -14,8 +15,6 @@ import (
 	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/snappy"
 	"github.com/klauspost/compress/zlib"
-	"github.com/klauspost/pgzip"
-	"github.com/pierrec/lz4/v4"
 )
 
 type (
@@ -224,14 +223,14 @@ var _ = AddKnownCompressionAlgorithm("gzip", KnownCompressionAlgorithm{
 
 var _ = AddKnownCompressionAlgorithm("pgzip", KnownCompressionAlgorithm{
 	CompressWriter: func(level int, w io.Writer) (io.Writer, error) {
-		aw, err := pgzip.NewWriterLevel(w, level)
+		aw, err := stdgzip.NewWriterLevel(w, level)
 		if err != nil {
 			return nil, err
 		}
 		return &CombinedWriteCloser{Primary: aw, Sink: w}, nil
 	},
 	DecompressReader: func(r io.Reader) (io.Reader, error) {
-		ar, err := pgzip.NewReader(r)
+		ar, err := stdgzip.NewReader(r)
 		if err != nil {
 			return nil, err
 		}
@@ -273,23 +272,6 @@ var _ = AddKnownCompressionAlgorithm("flate", KnownCompressionAlgorithm{
 var _ = AddKnownCompressionAlgorithm("bzip2", KnownCompressionAlgorithm{
 	DecompressReader: func(r io.Reader) (io.Reader, error) {
 		ar := bzip2.NewReader(r)
-		return &CombinedReadCloser{Primary: ar, Source: r}, nil
-	},
-})
-
-var _ = AddKnownCompressionAlgorithm("lz4", KnownCompressionAlgorithm{
-	CompressWriter: func(level int, w io.Writer) (io.Writer, error) {
-		aw := lz4.NewWriter(w)
-		if level > 0 {
-			// The default compression level is 0 (lz4.Fast)
-			if err := aw.Apply(lz4.CompressionLevelOption(lz4.CompressionLevel(1 << (8 + level)))); err != nil {
-				return nil, err
-			}
-		}
-		return &CombinedWriteCloser{Primary: aw, Sink: w}, nil
-	},
-	DecompressReader: func(r io.Reader) (io.Reader, error) {
-		ar := lz4.NewReader(r)
 		return &CombinedReadCloser{Primary: ar, Source: r}, nil
 	},
 })

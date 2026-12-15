@@ -32,13 +32,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/OneOfOne/xxhash"
-	"github.com/gofrs/uuid/v5"
-	"github.com/tilinna/z85"
-	"golang.org/x/text/cases"
-	"golang.org/x/text/language"
-	"go.yaml.in/yaml/v3"
-
 	"github.com/gosolu/bloblang/internal/value"
 	"github.com/gosolu/bloblang/internal/redact"
 )
@@ -85,9 +78,9 @@ var _ = registerSimpleMethod(
 		return func(v any, ctx FunctionContext) (any, error) {
 			switch t := v.(type) {
 			case string:
-				return cases.Title(language.English).String(t), nil
+				return titleCaseString(t), nil
 			case []byte:
-				return cases.Title(language.English).Bytes(t), nil
+				return titleCaseBytes(t), nil
 			}
 			return nil, value.NewTypeError(v, value.TString)
 		}, nil
@@ -174,11 +167,7 @@ var _ = registerSimpleMethod(
 			schemeFn = func(b []byte) (string, error) {
 				// TODO: Update this to support misaligned input data similar to the
 				// ascii85 encoder.
-				enc := make([]byte, z85.EncodedLen(len(b)))
-				if _, err := z85.Encode(enc, b); err != nil {
-					return "", err
-				}
-				return string(enc), nil
+				return z85Encode(b)
 			}
 		default:
 			return nil, fmt.Errorf("unrecognized encoding type: %v", schemeStr)
@@ -260,11 +249,7 @@ var _ = registerSimpleMethod(
 			schemeFn = func(b []byte) ([]byte, error) {
 				// TODO: Update this to support misaligned input data similar to the
 				// ascii85 decoder.
-				dec := make([]byte, z85.DecodedLen(len(b)))
-				if _, err := z85.Decode(dec, b); err != nil {
-					return nil, err
-				}
-				return dec, nil
+				return z85Decode(b)
 			}
 		default:
 			return nil, fmt.Errorf("unrecognized encoding type: %v", schemeStr)
@@ -953,9 +938,7 @@ root.h2 = this.value.hash(algorithm: "crc32", polynomial: "Koopman").encode("hex
 			}
 		case "xxhash64":
 			hashFn = func(b []byte) ([]byte, error) {
-				h := xxhash.New64()
-				_, _ = h.Write(b)
-				return []byte(strconv.FormatUint(h.Sum64(), 10)), nil
+				return []byte(strconv.FormatUint(xxhash64Sum(b), 10)), nil
 			}
 		case "crc32":
 			hashFn = func(b []byte) ([]byte, error) {
@@ -1022,21 +1005,21 @@ Returns UUID version 5 for the given string.`,
 				return nil, nil
 			}
 
-			var uns uuid.UUID
+			var uns uuidValue
 			if ns == nil {
-				uns = uuid.Nil
+				uns = uuidNil
 			} else {
 				switch *ns {
 				case "dns", "DNS":
-					uns = uuid.NamespaceDNS
+					uns = uuidNamespaceDNS
 				case "url", "URL":
-					uns = uuid.NamespaceURL
+					uns = uuidNamespaceURL
 				case "oid", "OID":
-					uns = uuid.NamespaceOID
+					uns = uuidNamespaceOID
 				case "x500", "X500":
-					uns = uuid.NamespaceX500
+					uns = uuidNamespaceX500
 				default:
-					uns, err = uuid.FromString(*ns)
+					uns, err = parseUUID(*ns)
 					if err != nil {
 						return nil, fmt.Errorf("invalid ns uuid: %q", *ns)
 					}
@@ -1045,9 +1028,9 @@ Returns UUID version 5 for the given string.`,
 
 			switch t := v.(type) {
 			case string:
-				return uuid.NewV5(uns, t).String(), nil
+				return newUUIDV5(uns, t).String(), nil
 			case []byte:
-				return uuid.NewV5(uns, string(t)).String(), nil
+				return newUUIDV5(uns, string(t)).String(), nil
 			}
 
 			return nil, value.NewTypeError(v, value.TString)
@@ -1423,63 +1406,6 @@ var _ = registerSimpleMethod(
 				return nil, fmt.Errorf("failed to parse value as JSON: %w", err)
 			}
 			return jObj, nil
-		}, nil
-	},
-)
-
-var _ = registerSimpleMethod(
-	NewMethodSpec(
-		"parse_yaml", "Parses a YAML string into a structured value",
-	).InCategory(
-		MethodCategoryParsing,
-		"Attempts to parse a string as a single YAML document and returns the result.",
-		NewExampleSpec("",
-			`root.doc = this.doc.parse_yaml()`,
-			`{"doc":"foo: bar"}`,
-			`{"doc":{"foo":"bar"}}`,
-		),
-	),
-	func(*ParsedParams) (simpleMethod, error) {
-		return func(v any, ctx FunctionContext) (any, error) {
-			var yamlBytes []byte
-			switch t := v.(type) {
-			case string:
-				yamlBytes = []byte(t)
-			case []byte:
-				yamlBytes = t
-			default:
-				return nil, value.NewTypeError(v, value.TString)
-			}
-			var sObj any
-			if err := yaml.Unmarshal(yamlBytes, &sObj); err != nil {
-				return nil, fmt.Errorf("failed to parse value as YAML: %w", err)
-			}
-			return sObj, nil
-		}, nil
-	},
-)
-
-var _ = registerSimpleMethod(
-	NewMethodSpec(
-		"format_yaml", "Formats a value as a YAML string",
-	).InCategory(
-		MethodCategoryParsing,
-		"Serializes a target value into a YAML byte array.",
-		NewExampleSpec("",
-			`root = this.doc.format_yaml()`,
-			`{"doc":{"foo":"bar"}}`,
-			`foo: bar
-`,
-		),
-		NewExampleSpec("Use the `.string()` method in order to coerce the result into a string.",
-			`root.doc = this.doc.format_yaml().string()`,
-			`{"doc":{"foo":"bar"}}`,
-			`{"doc":"foo: bar\n"}`,
-		),
-	),
-	func(*ParsedParams) (simpleMethod, error) {
-		return func(v any, ctx FunctionContext) (any, error) {
-			return yaml.Marshal(v)
 		}, nil
 	},
 )

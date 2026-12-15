@@ -5,9 +5,8 @@ package bloblang
 import (
 	"encoding/json"
 
-	"github.com/Jeffail/gabs/v2"
-
 	"github.com/gosolu/bloblang/internal/bloblang/query"
+	"github.com/gosolu/bloblang/internal/gabs"
 )
 
 // FunctionView describes a particular function belonging to a Bloblang

@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/Jeffail/gabs/v2"
+	"github.com/gosolu/bloblang/internal/gabs"
 )
 
 // Type represents a discrete value type supported by Bloblang queries.

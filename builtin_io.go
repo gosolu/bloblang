@@ -94,7 +94,7 @@ func init() {
 			ExampleNotTested("", `root.template = file("./templates/email.html").string()`).
 			ExampleNotTested(
 				"Use `no_cache` to read updated file contents during runtime, useful for hot-reloading configuration.",
-				`root.rules = file(path: "/etc/rules.yaml", no_cache: true).parse_yaml()`,
+				`root.rules = file(path: "/etc/rules.json", no_cache: true).parse_json()`,
 			),
 		func(args *ParsedParams) (Function, error) {
 			path, err := args.GetString("path")
@@ -142,7 +142,7 @@ func init() {
 			ExampleNotTested("", `root.lookup = file_rel("../data/lookup.csv").parse_csv()`).
 			ExampleNotTested(
 				"Use `no_cache` to read updated file contents during runtime, useful for reloading data files without restarting.",
-				`root.translations = file_rel(path: "./i18n/en.yaml", no_cache: true).parse_yaml()`,
+				`root.translations = file_rel(path: "./i18n/en.json", no_cache: true).parse_json()`,
 			),
 		func(args *ParsedParams) (Function, error) {
 			path, err := args.GetString("path")

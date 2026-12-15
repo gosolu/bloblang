@@ -13,7 +13,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Jeffail/gabs/v2"
+	"github.com/gosolu/bloblang/internal/gabs"
 
 	"github.com/gosolu/bloblang/internal/bloblang"
 	"github.com/gosolu/bloblang/internal/bloblang/mapping"

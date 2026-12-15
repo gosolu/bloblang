@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Jeffail/gabs/v2"
+	"github.com/gosolu/bloblang/internal/gabs"
 	jsonschema "github.com/xeipuuv/gojsonschema"
 
 	"github.com/gosolu/bloblang/internal/value"

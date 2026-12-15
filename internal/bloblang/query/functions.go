@@ -11,11 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Jeffail/gabs/v2"
-	"github.com/gofrs/uuid/v5"
-	gonanoid "github.com/matoous/go-nanoid/v2"
-	"github.com/segmentio/ksuid"
-
+	"github.com/gosolu/bloblang/internal/gabs"
 	"github.com/gosolu/bloblang/internal/value"
 )
 
@@ -959,7 +955,7 @@ root.request_id = uuid_v4()`,
 		),
 	),
 	func(_ FunctionContext) (any, error) {
-		u4, err := uuid.NewV4()
+		u4, err := newUUIDV4()
 		if err != nil {
 			panic(err)
 		}
@@ -983,13 +979,13 @@ var _ = registerFunction(
 		}
 		return ClosureFunction("function uuid_v7", func(fctx FunctionContext) (any, error) {
 			if time == nil {
-				u7, err := uuid.NewV7()
+				u7, err := newUUIDV7()
 				if err != nil {
 					return nil, fmt.Errorf("unable to generate uuid v7: %w", err)
 				}
 				return u7.String(), nil
 			}
-			u7, err := uuid.NewV7AtTime(*time)
+			u7, err := newUUIDV7AtTime(*time)
 			if err != nil {
 				return nil, fmt.Errorf("unable to generate uuid v7 at time %s: %w", *time, err)
 			}
@@ -1027,12 +1023,12 @@ func nanoidFunction(args *ParsedParams) (Function, error) {
 	}
 	return ClosureFunction("function nanoid", func(ctx FunctionContext) (any, error) {
 		if alphabetArg != nil {
-			return gonanoid.Generate(*alphabetArg, int(*lenArg))
+			return generateNanoid(*alphabetArg, int(*lenArg))
 		}
 		if lenArg != nil {
-			return gonanoid.New(int(*lenArg))
+			return generateNanoid(nanoidDefaultAlphabet, int(*lenArg))
 		}
-		return gonanoid.New()
+		return generateNanoid(nanoidDefaultAlphabet, nanoidDefaultSize)
 	}, nil), nil
 }
 
@@ -1052,7 +1048,7 @@ var _ = registerSimpleFunction(
 		),
 	),
 	func(_ FunctionContext) (any, error) {
-		return ksuid.New().String(), nil
+		return generateKSUID()
 	},
 )
 

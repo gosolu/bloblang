@@ -6,10 +6,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/itchyny/timefmt-go"
-	"github.com/rickb777/period"
-
 	"github.com/gosolu/bloblang/internal/bloblang/query"
+	"github.com/gosolu/bloblang/internal/period"
+	"github.com/gosolu/bloblang/internal/timefmt"
 )
 
 func asDeprecated(s *PluginSpec) *PluginSpec {
@@ -148,14 +147,12 @@ func init() {
 
 	MustRegisterMethodV2("ts_add_iso8601", tsAddISOSpec,
 		tsModifyISOCtor(func(d period.Period, t time.Time) time.Time {
-			r, _ := d.AddTo(t)
-			return r
+			return d.AddTo(t)
 		}))
 
 	MustRegisterMethodV2("ts_sub_iso8601", tsSubISOSpec,
 		tsModifyISOCtor(func(d period.Period, t time.Time) time.Time {
-			r, _ := d.Negate().AddTo(t)
-			return r
+			return d.Negate().AddTo(t)
 		}))
 
 	//--------------------------------------------------------------------------
