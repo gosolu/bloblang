@@ -37,7 +37,7 @@ import (
 	"github.com/tilinna/z85"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/gosolu/bloblang/internal/value"
 	"github.com/gosolu/bloblang/internal/redact"

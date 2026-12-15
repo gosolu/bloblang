@@ -6,15 +6,14 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/Jeffail/gabs/v2"
-	"github.com/fatih/color"
-	"github.com/urfave/cli/v2"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/gosolu/bloblang/internal/bloblang"
 	"github.com/gosolu/bloblang/internal/bloblang/mapping"
@@ -26,118 +25,154 @@ import (
 	"github.com/gosolu/bloblang/internal/value"
 )
 
-var red = color.New(color.FgRed).SprintFunc()
+type stringSliceFlag []string
 
-func newApp(stdout, stderr io.Writer) *cli.App {
-	return &cli.App{
-		Name:  "blobl",
-		Usage: "Execute a Bloblang mapping on documents consumed via stdin or file",
-		Description: `
-Provides a convenient tool for mapping JSON documents over the command line:
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
 
-  cat documents.jsonl | blobl 'foo.bar.map_each(this.uppercase())'
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
 
-  echo '{"foo":"bar"}' | blobl -f ./mapping.blobl
+type runConfig struct {
+	threads        int
+	raw            bool
+	pretty         bool
+	file           string
+	input          string
+	maxTokenLength int
+	envFiles       stringSliceFlag
+}
 
-  blobl -i input.jsonl -f ./mapping.blobl`[1:],
-		Flags: []cli.Flag{
-			&cli.IntFlag{
-				Name:    "threads",
-				Aliases: []string{"t"},
-				Value:   1,
-				Usage:   "the number of processing threads to use, when >1 ordering is no longer guaranteed.",
-			},
-			&cli.BoolFlag{
-				Name:    "raw",
-				Aliases: []string{"r"},
-				Usage:   "consume raw strings.",
-			},
-			&cli.BoolFlag{
-				Name:    "pretty",
-				Aliases: []string{"p"},
-				Usage:   "pretty-print output.",
-			},
-			&cli.StringFlag{
-				Name:    "file",
-				Aliases: []string{"f"},
-				Usage:   "execute a mapping from a file.",
-			},
-			&cli.StringFlag{
-				Name:    "input",
-				Aliases: []string{"i"},
-				Usage:   "read input from a file instead of stdin.",
-			},
-			&cli.IntFlag{
-				Name:  "max-token-length",
-				Usage: "Set the buffer size for document lines.",
-				Value: bufio.MaxScanTokenSize,
-			},
-			&cli.StringSliceFlag{
-				Name:    "env-file",
-				Aliases: []string{"e"},
-				Value:   cli.NewStringSlice(),
-				Usage:   "import environment variables from a dotenv file",
-			},
-		},
-		Before: preApplyEnvFiles,
-		Action: func(c *cli.Context) error {
-			return run(c, stdout, stderr)
-		},
-		Commands: []*cli.Command{
-			{
-				Name:  "server",
-				Usage: "EXPERIMENTAL: Run a web server that hosts a Bloblang app",
-				Description: `
-Run a web server that provides an interactive application for writing and
-testing Bloblang mappings.
+type app struct {
+	stdout io.Writer
+	stderr io.Writer
+}
 
-**WARNING** This server is intended for local debugging and experimentation
-purposes only. Do NOT expose it to the internet.`[1:],
-				Action: runServer,
-				Flags: []cli.Flag{
-					&cli.StringFlag{
-						Name:  "host",
-						Value: "localhost",
-						Usage: "the host to bind to.",
-					},
-					&cli.StringFlag{
-						Name:    "port",
-						Value:   "4195",
-						Aliases: []string{"p"},
-						Usage:   "the port to bind to.",
-					},
-					&cli.BoolFlag{
-						Name:    "no-open",
-						Value:   false,
-						Aliases: []string{"n"},
-						Usage:   "do not open the app in the browser automatically.",
-					},
-					&cli.StringFlag{
-						Name:    "mapping-file",
-						Value:   "",
-						Aliases: []string{"m"},
-						Usage:   "an optional path to a mapping file to load as the initial mapping within the app.",
-					},
-					&cli.StringFlag{
-						Name:    "input-file",
-						Value:   "",
-						Aliases: []string{"i"},
-						Usage:   "an optional path to an input file to load as the initial input to the mapping within the app.",
-					},
-					&cli.BoolFlag{
-						Name:    "write",
-						Value:   false,
-						Aliases: []string{"w"},
-						Usage:   "when editing a mapping and/or input file write changes made back to the respective source file, if the file does not exist it will be created.",
-					},
-				},
-			},
-		},
+func newApp(stdout, stderr io.Writer) *app {
+	return &app{
+		stdout: stdout,
+		stderr: stderr,
 	}
 }
 
-func preApplyEnvFiles(c *cli.Context) error {
-	dotEnvPaths, err := filepath.Globs(ifs.OS(), c.StringSlice("env-file"))
+func (a *app) Run(args []string) error {
+	if len(args) > 0 {
+		args = args[1:]
+	}
+
+	var cfg runConfig
+	fs := flag.NewFlagSet("blobl", flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	fs.IntVar(&cfg.threads, "threads", 1, "the number of processing threads to use, when >1 ordering is no longer guaranteed.")
+	fs.IntVar(&cfg.threads, "t", 1, "shorthand for --threads")
+	fs.BoolVar(&cfg.raw, "raw", false, "consume raw strings.")
+	fs.BoolVar(&cfg.raw, "r", false, "shorthand for --raw")
+	fs.BoolVar(&cfg.pretty, "pretty", false, "pretty-print output.")
+	fs.BoolVar(&cfg.pretty, "p", false, "shorthand for --pretty")
+	fs.StringVar(&cfg.file, "file", "", "execute a mapping from a file.")
+	fs.StringVar(&cfg.file, "f", "", "shorthand for --file")
+	fs.StringVar(&cfg.input, "input", "", "read input from a file instead of stdin.")
+	fs.StringVar(&cfg.input, "i", "", "shorthand for --input")
+	fs.IntVar(&cfg.maxTokenLength, "max-token-length", bufio.MaxScanTokenSize, "set the buffer size for document lines.")
+	fs.Var(&cfg.envFiles, "env-file", "import environment variables from a dotenv file.")
+	fs.Var(&cfg.envFiles, "e", "shorthand for --env-file")
+	fs.Usage = func() {
+		fmt.Fprintf(a.stderr, `Usage:
+  blobl [flags] [mapping]
+  blobl server [flags]
+
+Execute a Bloblang mapping on documents consumed via stdin or file:
+
+  cat documents.jsonl | blobl 'foo.bar.map_each(this.uppercase())'
+  echo '{"foo":"bar"}' | blobl -f ./mapping.blobl
+  blobl -i input.jsonl -f ./mapping.blobl
+
+Flags:
+  -t, --threads int          the number of processing threads to use, when >1 ordering is no longer guaranteed (default 1)
+  -r, --raw                  consume raw strings
+  -p, --pretty               pretty-print output
+  -f, --file string          execute a mapping from a file
+  -i, --input string         read input from a file instead of stdin
+      --max-token-length int set the buffer size for document lines (default %d)
+  -e, --env-file string      import environment variables from a dotenv file (repeatable)
+  -h, --help                 show help
+
+Commands:
+  server                     run a local web server hosting the Bloblang editor app
+`, bufio.MaxScanTokenSize)
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	if err := applyEnvFiles(cfg.envFiles); err != nil {
+		return err
+	}
+
+	posArgs := fs.Args()
+	if len(posArgs) > 0 && posArgs[0] == "server" {
+		return a.runServerCmd(posArgs[1:])
+	}
+
+	var mappingArg string
+	if len(posArgs) > 0 {
+		mappingArg = posArgs[0]
+	}
+	return run(cfg, mappingArg, a.stdout, a.stderr)
+}
+
+func (a *app) runServerCmd(args []string) error {
+	var cfg serverConfig
+	fs := flag.NewFlagSet("blobl server", flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	fs.StringVar(&cfg.host, "host", "localhost", "the host to bind to.")
+	fs.StringVar(&cfg.port, "port", "4195", "the port to bind to.")
+	fs.StringVar(&cfg.port, "p", "4195", "shorthand for --port")
+	fs.BoolVar(&cfg.noOpen, "no-open", false, "do not open the app in the browser automatically.")
+	fs.BoolVar(&cfg.noOpen, "n", false, "shorthand for --no-open")
+	fs.StringVar(&cfg.mappingFile, "mapping-file", "", "an optional path to a mapping file to load as the initial mapping within the app.")
+	fs.StringVar(&cfg.mappingFile, "m", "", "shorthand for --mapping-file")
+	fs.StringVar(&cfg.inputFile, "input-file", "", "an optional path to an input file to load as the initial input to the mapping within the app.")
+	fs.StringVar(&cfg.inputFile, "i", "", "shorthand for --input-file")
+	fs.BoolVar(&cfg.write, "write", false, "write changes back to the mapping and/or input file.")
+	fs.BoolVar(&cfg.write, "w", false, "shorthand for --write")
+	fs.Usage = func() {
+		fmt.Fprint(a.stderr, `Usage:
+  blobl server [flags]
+
+Run a local web server providing an interactive app for writing and testing
+Bloblang mappings. Intended for local debugging only; do NOT expose to the internet.
+
+Flags:
+      --host string          the host to bind to (default "localhost")
+  -p, --port string          the port to bind to (default "4195")
+  -n, --no-open              do not open the app in the browser automatically
+  -m, --mapping-file string  initial mapping file to load
+  -i, --input-file string    initial input file to load
+  -w, --write                write edits back to the mapping and/or input file
+  -h, --help                 show help
+`)
+	}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	return runServer(cfg)
+}
+
+func applyEnvFiles(envFiles []string) error {
+	dotEnvPaths, err := filepath.Globs(ifs.OS(), envFiles)
 	if err != nil {
 		return fmt.Errorf("failed to resolve env file glob pattern: %w", err)
 	}
@@ -257,12 +292,12 @@ func (e *execCache) executeMapping(exec *mapping.Executor, rawInput, prettyOutpu
 	return resultStr, nil
 }
 
-func run(c *cli.Context, stdout, stderr io.Writer) error {
-	t := max(c.Int("threads"), 1)
-	raw := c.Bool("raw")
-	pretty := c.Bool("pretty")
-	file := c.String("file")
-	mb := []byte(c.Args().First())
+func run(cfg runConfig, mappingArg string, stdout, stderr io.Writer) error {
+	t := max(cfg.threads, 1)
+	raw := cfg.raw
+	pretty := cfg.pretty
+	file := cfg.file
+	mb := []byte(mappingArg)
 
 	if file != "" {
 		if len(mb) > 0 {
@@ -294,51 +329,57 @@ func run(c *cli.Context, stdout, stderr io.Writer) error {
 	}
 
 	inputsChan := make(chan []byte)
-	eg, _ := errgroup.WithContext(c.Context)
-	eg.Go(func() error {
+	var (
+		wg      sync.WaitGroup
+		readErr error
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
 		defer close(inputsChan)
 
 		var r io.Reader = os.Stdin
-		if filePath := c.String("input"); filePath != "" {
-			f, err := os.Open(filePath)
+		if cfg.input != "" {
+			f, err := os.Open(cfg.input)
 			if err != nil {
-				return fmt.Errorf("failed to open input file: %w", err)
+				readErr = fmt.Errorf("failed to open input file: %w", err)
+				return
 			}
 			defer f.Close()
 			r = f
 		}
 		scanner := bufio.NewScanner(r)
-		scanner.Buffer(nil, c.Int("max-token-length"))
+		scanner.Buffer(nil, cfg.maxTokenLength)
 		for scanner.Scan() {
 			input := make([]byte, len(scanner.Bytes()))
 			copy(input, scanner.Bytes())
 			inputsChan <- input
 		}
-		return scanner.Err()
-	})
+		readErr = scanner.Err()
+	}()
 
 	var mu sync.Mutex
 
 	for i := 0; i < t; i++ {
-		eg.Go(func() error {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			execCache := newExecCache()
-			for {
-				input, open := <-inputsChan
-				if !open {
-					return nil
-				}
+			for input := range inputsChan {
 				res, err := execCache.executeMapping(exec, raw, pretty, input)
 
 				mu.Lock()
 				if err != nil {
-					fmt.Fprintln(stderr, red(fmt.Sprintf("failed to execute map: %v", err)))
+					fmt.Fprintf(stderr, "failed to execute map: %v\n", err)
 				} else {
 					fmt.Fprintln(stdout, res)
 				}
 				mu.Unlock()
 			}
-		})
+		}()
 	}
 
-	return eg.Wait()
+	wg.Wait()
+	return readErr
 }

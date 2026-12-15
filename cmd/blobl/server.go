@@ -20,8 +20,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/urfave/cli/v2"
-
 	"github.com/gosolu/bloblang/internal/bloblang"
 	"github.com/gosolu/bloblang/internal/bloblang/parser"
 	"github.com/gosolu/bloblang/internal/filepath/ifs"
@@ -142,8 +140,17 @@ func (f *fileSync) mapping() string {
 	return f.mappingString
 }
 
-func runServer(c *cli.Context) error {
-	fSync := newFileSync(c.String("input-file"), c.String("mapping-file"), c.Bool("write"))
+type serverConfig struct {
+	host        string
+	port        string
+	noOpen      bool
+	mappingFile string
+	inputFile   string
+	write       bool
+}
+
+func runServer(cfg serverConfig) error {
+	fSync := newFileSync(cfg.inputFile, cfg.mappingFile, cfg.write)
 	defer fSync.write()
 
 	mux := http.NewServeMux()
@@ -210,10 +217,10 @@ func runServer(c *cli.Context) error {
 		}
 	})
 
-	host, port := c.String("host"), c.String("port")
+	host, port := cfg.host, cfg.port
 	bindAddress := host + ":" + port
 
-	if !c.Bool("no-open") {
+	if !cfg.noOpen {
 		u, err := url.Parse("http://localhost:" + port)
 		if err != nil {
 			return fmt.Errorf("failed to parse URL: %w", err)
