@@ -16,7 +16,6 @@ import (
 	gonanoid "github.com/matoous/go-nanoid/v2"
 	"github.com/segmentio/ksuid"
 
-	"github.com/gosolu/bloblang/internal/tracing"
 	"github.com/gosolu/bloblang/internal/value"
 )
 
@@ -237,50 +236,6 @@ root.processed_by = "ai"`,
 	),
 	func(ctx FunctionContext) (any, error) {
 		return ctx.MsgBatch.Get(ctx.Index).AsBytes(), nil
-	},
-)
-
-//------------------------------------------------------------------------------
-
-var _ = registerSimpleFunction(
-	NewFunctionSpec(
-		FunctionCategoryMessage, "tracing_span",
-		"Returns the OpenTelemetry tracing span attached to the message as a text map object, or `null` if no span exists. Use this to propagate trace context to downstream systems via headers or metadata.",
-		NewExampleSpec("",
-			`root.headers.traceparent = tracing_span().traceparent`,
-			`{"some_stuff":"just can't be explained by science"}`,
-			`{"headers":{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}}`,
-		),
-		NewExampleSpec("Forward all tracing fields to output metadata.",
-			`meta = tracing_span()`,
-		),
-	).Experimental(),
-	func(fCtx FunctionContext) (any, error) {
-		span := tracing.GetSpan(fCtx.MsgBatch.Get(fCtx.Index))
-		if span == nil {
-			return nil, nil
-		}
-		return span.TextMap()
-	},
-)
-
-//------------------------------------------------------------------------------
-
-var _ = registerSimpleFunction(
-	NewFunctionSpec(
-		FunctionCategoryMessage, "tracing_id",
-		"Returns the OpenTelemetry trace ID for the message, or an empty string if no tracing span exists. Use this to correlate logs and events with distributed traces.",
-		NewExampleSpec("",
-			`meta trace_id = tracing_id()`,
-		),
-		NewExampleSpec("Add trace ID to structured logs.",
-			`root.log_entry = this
-root.log_entry.trace_id = tracing_id()`,
-		),
-	).Experimental(),
-	func(fCtx FunctionContext) (any, error) {
-		traceID := tracing.GetTraceID(fCtx.MsgBatch.Get(fCtx.Index))
-		return traceID, nil
 	},
 )
 

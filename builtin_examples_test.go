@@ -10,9 +10,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/gosolu/bloblang"
 	"github.com/gosolu/bloblang/internal/bloblang/mapping"
@@ -56,16 +53,6 @@ func TestFunctionExamples(t *testing.T) {
 
 				for j, io := range e.Results {
 					part := message.NewPart([]byte(io[0]))
-					textMap := propagation.MapCarrier{
-						"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-					}
-					otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}))
-
-					textProp := otel.GetTextMapPropagator()
-					otelCtx := textProp.Extract(message.GetContext(part), textMap)
-					pCtx, _ := noop.NewTracerProvider().Tracer("blobby").Start(otelCtx, "test")
-					part = message.WithContext(pCtx, part)
-
 					p, err := execMappingOnPart(m, part)
 					exp := io[1]
 					if strings.HasPrefix(exp, "Error(") {
