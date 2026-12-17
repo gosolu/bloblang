@@ -1026,9 +1026,9 @@ func nanoidFunction(args *ParsedParams) (Function, error) {
 			return generateNanoid(*alphabetArg, int(*lenArg))
 		}
 		if lenArg != nil {
-			return generateNanoid(nanoidDefaultAlphabet, int(*lenArg))
+			return generateNanoidDefault(int(*lenArg))
 		}
-		return generateNanoid(nanoidDefaultAlphabet, nanoidDefaultSize)
+		return generateNanoidDefault(nanoidDefaultSize)
 	}, nil), nil
 }
 

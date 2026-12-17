@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/bits"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -108,17 +109,69 @@ func newUUIDV5(ns uuidValue, name string) uuidValue {
 	return u
 }
 
-func newUUIDV7() (uuidValue, error) {
-	return newUUIDV7AtTime(time.Now())
+const (
+	maxV7Counter      uint16 = 0x0fff
+	v7CounterSeedMask uint16 = 0x07ff
+	maxV7Timestamp    uint64 = 1<<48 - 1
+)
+
+type uuidV7Gen struct {
+	mu              sync.Mutex
+	lastRequestedMs uint64
+	lastMs          uint64
+	counter         uint16
+	seeded          bool
 }
 
-func newUUIDV7AtTime(t time.Time) (uuidValue, error) {
+var defaultUUIDV7Gen = &uuidV7Gen{}
+
+func seedV7Counter() (uint16, error) {
+	var buf [2]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint16(buf[:]) & v7CounterSeedMask, nil
+}
+
+func (g *uuidV7Gen) nextSequence(ms uint64, clampBackwards bool) (uint64, uint16, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if !g.seeded || ms > g.lastMs || (!clampBackwards && ms < g.lastRequestedMs) {
+		counter, err := seedV7Counter()
+		if err != nil {
+			return 0, 0, err
+		}
+		g.seeded = true
+		g.lastMs, g.lastRequestedMs, g.counter = ms, ms, counter
+		return ms, counter, nil
+	}
+
+	if g.counter >= maxV7Counter {
+		counter, err := seedV7Counter()
+		if err != nil {
+			return 0, 0, err
+		}
+		if g.lastMs < maxV7Timestamp {
+			g.lastMs++
+		}
+		g.counter = counter
+	} else {
+		g.counter++
+	}
+	g.lastRequestedMs = ms
+	return g.lastMs, g.counter, nil
+}
+
+func (g *uuidV7Gen) newV7(t time.Time, clampBackwards bool) (uuidValue, error) {
 	var u uuidValue
-	if _, err := rand.Read(u[6:]); err != nil {
+
+	atMs := min(uint64(max(t.UnixMilli(), 0)), maxV7Timestamp)
+	ms, counter, err := g.nextSequence(atMs, clampBackwards)
+	if err != nil {
 		return uuidNil, err
 	}
 
-	ms := uint64(t.UnixMilli())
 	u[0] = byte(ms >> 40)
 	u[1] = byte(ms >> 32)
 	u[2] = byte(ms >> 24)
@@ -126,9 +179,22 @@ func newUUIDV7AtTime(t time.Time) (uuidValue, error) {
 	u[4] = byte(ms >> 8)
 	u[5] = byte(ms)
 
+	binary.BigEndian.PutUint16(u[6:8], counter)
 	u[6] = (u[6] & 0x0f) | 0x70
+
+	if _, err := rand.Read(u[8:16]); err != nil {
+		return uuidNil, err
+	}
 	u[8] = (u[8] & 0x3f) | 0x80
 	return u, nil
+}
+
+func newUUIDV7() (uuidValue, error) {
+	return defaultUUIDV7Gen.newV7(time.Now(), true)
+}
+
+func newUUIDV7AtTime(t time.Time) (uuidValue, error) {
+	return defaultUUIDV7Gen.newV7(t, false)
 }
 
 func uuidV7Timestamp(u uuidValue) (time.Time, error) {
@@ -151,16 +217,23 @@ const (
 	nanoidDefaultSize     = 21
 )
 
-func generateNanoid(alphabet string, size int) (string, error) {
+func generateNanoidDefault(size int) (string, error) {
 	if size < 0 {
-		return "", fmt.Errorf("nanoid size must be non-negative, got %d", size)
+		return "", errors.New("negative id length")
 	}
+	if size == 0 {
+		return "", nil
+	}
+	return generateNanoid(nanoidDefaultAlphabet, size)
+}
+
+func generateNanoid(alphabet string, size int) (string, error) {
 	chars := []rune(alphabet)
 	if len(chars) == 0 || len(chars) > 255 {
 		return "", errors.New("nanoid alphabet must contain between 1 and 255 characters")
 	}
-	if size == 0 {
-		return "", nil
+	if size <= 0 {
+		return "", errors.New("size must be positive integer")
 	}
 	if len(chars) == 1 {
 		out := make([]rune, size)

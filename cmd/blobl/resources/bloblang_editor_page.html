@@ -83,6 +83,9 @@
     function execute() {
         const request = new Request('execute', {
             method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+            },
             body: JSON.stringify({
                 mapping: getMapping(),
                 input: getInput(),

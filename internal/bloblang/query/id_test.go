@@ -3,6 +3,7 @@ package query
 import (
 	"encoding/hex"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,18 +47,64 @@ func TestUUIDHelpers(t *testing.T) {
 	u7, err := newUUIDV7AtTime(ts)
 	require.NoError(t, err)
 	assert.Equal(t, byte(7), u7.version())
+	assert.Equal(t, byte(0x80), u7[8]&0xc0)
 	gotTS, err := uuidV7Timestamp(u7)
 	require.NoError(t, err)
 	assert.Equal(t, ts.Truncate(time.Millisecond), gotTS)
+
+	// UUIDv7 clamps pre-1970 timestamps to Unix epoch 0 instead of wrapping.
+	preEpoch, err := newUUIDV7AtTime(time.UnixMilli(-5000))
+	require.NoError(t, err)
+	preEpochTS, err := uuidV7Timestamp(preEpoch)
+	require.NoError(t, err)
+	assert.Equal(t, time.UnixMilli(0), preEpochTS)
+
+	// UUIDv7 monotonicity within the same millisecond (including counter rollover).
+	gen := &uuidV7Gen{}
+	fixedTime := time.Date(2025, time.June, 1, 12, 0, 0, 0, time.UTC)
+	var prev string
+	for i := 0; i < 5000; i++ {
+		u, err := gen.newV7(fixedTime, true)
+		require.NoError(t, err)
+		assert.Equal(t, byte(7), u.version())
+		assert.Equal(t, byte(0x80), u[8]&0xc0)
+		s := u.String()
+		if prev != "" {
+			require.Less(t, prev, s, "UUIDv7 must be strictly monotonic at iteration %d", i)
+		}
+		prev = s
+	}
+
+	// Concurrent UUIDv7 generation (race-detector coverage).
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				u, err := newUUIDV7()
+				require.NoError(t, err)
+				assert.Equal(t, byte(7), u.version())
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestNanoidHelper(t *testing.T) {
-	id, err := generateNanoid(nanoidDefaultAlphabet, nanoidDefaultSize)
+	id, err := generateNanoidDefault(nanoidDefaultSize)
 	require.NoError(t, err)
 	assert.Len(t, id, 21)
 	for _, r := range id {
 		assert.True(t, strings.ContainsRune(nanoidDefaultAlphabet, r))
 	}
+
+	id, err = generateNanoidDefault(0)
+	require.NoError(t, err)
+	assert.Equal(t, "", id)
+
+	_, err = generateNanoidDefault(-1)
+	require.Error(t, err)
 
 	id, err = generateNanoid("abcde", 54)
 	require.NoError(t, err)
@@ -70,9 +117,8 @@ func TestNanoidHelper(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "aaaaa", id)
 
-	id, err = generateNanoid("abc", 0)
-	require.NoError(t, err)
-	assert.Equal(t, "", id)
+	_, err = generateNanoid("abc", 0)
+	require.EqualError(t, err, "size must be positive integer")
 
 	_, err = generateNanoid("", 5)
 	require.Error(t, err)

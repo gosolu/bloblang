@@ -4,8 +4,8 @@ package period
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -34,6 +34,11 @@ type Period struct {
 	// fracNanos stores any sub-unit fractional contribution converted to nanoseconds.
 	// ISO 8601 permits a fractional part only on the final component.
 	fracNanos int64
+
+	// hasCalFrac is true when a calendar component (Y, M, W, or D) had a
+	// non-zero fractional part. In that case AddTo uses the approximate total
+	// duration, matching rickb777/period.
+	hasCalFrac bool
 }
 
 // Parse parses an ISO 8601 duration string such as "P1Y2M3DT4H5M6.5S" or "P2W".
@@ -61,7 +66,7 @@ func Parse(s string) (Period, error) {
 	}
 
 	inTime := false
-	lastOrder := -1
+	var seenMask uint8
 	var fracDesignator byte
 	seenAny := false
 
@@ -71,7 +76,6 @@ func Parse(s string) (Period, error) {
 				return Period{}, fmt.Errorf("%s: duplicate 'T' designator", s)
 			}
 			inTime = true
-			lastOrder = -1
 			i++
 			if i == len(rest) {
 				return Period{}, fmt.Errorf("%s: empty time section after 'T'", s)
@@ -79,7 +83,13 @@ func Parse(s string) (Period, error) {
 			continue
 		}
 
-		// Parse optional leading sign on component or unsigned digits with optional fraction.
+		// Parse optional leading '-' sign on component followed by digits and optional fraction.
+		compNeg := false
+		if rest[i] == '-' {
+			compNeg = true
+			i++
+		}
+
 		numStart := i
 		dotPos := -1
 		for i < len(rest) {
@@ -103,10 +113,6 @@ func Parse(s string) (Period, error) {
 		designator := rest[i]
 		i++
 
-		if fracDesignator != 0 {
-			return Period{}, fmt.Errorf("%s: '%c' & '%c' only the last field can have a fraction", s, fracDesignator, designator)
-		}
-
 		intPartStr := rest[numStart : i-1]
 		fracPartStr := ""
 		if dotPos != -1 {
@@ -115,7 +121,6 @@ func Parse(s string) (Period, error) {
 			if intPartStr == "" && fracPartStr == "" {
 				return Period{}, fmt.Errorf("%s: invalid number before '%c'", s, designator)
 			}
-			fracDesignator = designator
 		}
 
 		var intVal int64
@@ -127,12 +132,24 @@ func Parse(s string) (Period, error) {
 			}
 		}
 
-		order, unitSecs, err := classifyDesignator(s, designator, inTime, lastOrder)
+		hasNonZeroFrac := hasNonZeroDigit(fracPartStr)
+		if fracDesignator != 0 && (intVal != 0 || hasNonZeroFrac) {
+			return Period{}, fmt.Errorf("%s: '%c' & '%c' only the last field can have a fraction", s, fracDesignator, designator)
+		}
+		if dotPos != -1 && hasNonZeroFrac {
+			fracDesignator = designator
+		}
+
+		bit, unitSecs, err := classifyDesignator(s, designator, inTime, seenMask)
 		if err != nil {
 			return Period{}, err
 		}
-		lastOrder = order
+		seenMask |= bit
 		seenAny = true
+
+		if compNeg {
+			intVal = -intVal
+		}
 
 		if !inTime {
 			switch designator {
@@ -156,8 +173,15 @@ func Parse(s string) (Period, error) {
 			}
 		}
 
-		if fracPartStr != "" {
-			p.fracNanos = parseFractionToNanos(fracPartStr, unitSecs)
+		if hasNonZeroFrac {
+			fracNs := parseFractionToNanos(fracPartStr, unitSecs)
+			if compNeg {
+				fracNs = -fracNs
+			}
+			p.fracNanos = fracNs
+			if !inTime {
+				p.hasCalFrac = true
+			}
 		}
 	}
 
@@ -168,57 +192,70 @@ func Parse(s string) (Period, error) {
 	return p, nil
 }
 
-func classifyDesignator(orig string, d byte, inTime bool, lastOrder int) (order int, unitSecs int64, err error) {
+func hasNonZeroDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyDesignator(orig string, d byte, inTime bool, seenMask uint8) (bit uint8, unitSecs int64, err error) {
 	if !inTime {
 		switch d {
 		case 'Y':
-			order, unitSecs = 0, secondsPerYear
+			bit, unitSecs = 1<<0, secondsPerYear
 		case 'M':
-			order, unitSecs = 1, secondsPerMonth
+			bit, unitSecs = 1<<1, secondsPerMonth
 		case 'W':
-			order, unitSecs = 2, secondsPerWeek
+			bit, unitSecs = 1<<2, secondsPerWeek
 		case 'D':
-			order, unitSecs = 3, secondsPerDay
+			bit, unitSecs = 1<<3, secondsPerDay
 		default:
 			return 0, 0, fmt.Errorf("%s: '%c' designator cannot occur here", orig, d)
 		}
 	} else {
 		switch d {
 		case 'H':
-			order, unitSecs = 0, secondsPerHour
+			bit, unitSecs = 1<<4, secondsPerHour
 		case 'M':
-			order, unitSecs = 1, secondsPerMin
+			bit, unitSecs = 1<<5, secondsPerMin
 		case 'S':
-			order, unitSecs = 2, 1
+			bit, unitSecs = 1<<6, 1
 		default:
 			return 0, 0, fmt.Errorf("%s: '%c' designator cannot occur here", orig, d)
 		}
 	}
 
-	if order <= lastOrder {
-		return 0, 0, fmt.Errorf("%s: '%c' designator cannot occur here", orig, d)
+	if seenMask&bit != 0 {
+		return 0, 0, fmt.Errorf("%s: '%c' designator cannot occur more than once", orig, d)
 	}
-	return order, unitSecs, nil
+	return bit, unitSecs, nil
 }
 
 func parseFractionToNanos(fracDigits string, unitSecs int64) int64 {
-	if unitSecs == 1 {
-		// Exact nanosecond parsing for fractional seconds (up to 9 digits).
-		if len(fracDigits) > 9 {
-			fracDigits = fracDigits[:9]
-		}
-		if len(fracDigits) < 9 {
-			fracDigits += strings.Repeat("0", 9-len(fracDigits))
-		}
-		ns, _ := strconv.ParseInt(fracDigits, 10, 64)
-		return ns
-	}
-
-	f, err := strconv.ParseFloat("0."+fracDigits, 64)
-	if err != nil {
+	fracInt, ok := new(big.Int).SetString(fracDigits, 10)
+	if !ok || fracInt.Sign() == 0 {
 		return 0
 	}
-	return int64(math.Round(f * float64(unitSecs) * float64(time.Second)))
+	// Compute fracInt * unitSecs * 1e9 / 10^len(fracDigits), truncating towards zero
+	// to match rickb777/period's big.Int QuoRem behavior.
+	num := new(big.Int).Mul(fracInt, big.NewInt(unitSecs))
+	num.Mul(num, big.NewInt(int64(time.Second)))
+	denom := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(len(fracDigits))), nil)
+	q := new(big.Int).Quo(num, denom)
+	return clampBigIntToInt64(q)
+}
+
+func clampBigIntToInt64(v *big.Int) int64 {
+	if v.IsInt64() {
+		return v.Int64()
+	}
+	if v.Sign() < 0 {
+		return math.MinInt64
+	}
+	return math.MaxInt64
 }
 
 // Negate returns a Period with the opposite sign.
@@ -227,9 +264,14 @@ func (p Period) Negate() Period {
 	return p
 }
 
-// AddTo adds the period to t using calendar arithmetic for years, months, weeks,
-// and days, and exact duration arithmetic for time components.
+// AddTo adds the period to t using calendar arithmetic for whole years, months,
+// weeks, and days, and exact duration arithmetic for time components. When any
+// calendar component has a fractional part, AddTo adds the approximate duration.
 func (p Period) AddTo(t time.Time) time.Time {
+	if p.hasCalFrac {
+		return t.Add(p.DurationApprox())
+	}
+
 	sign := int64(1)
 	if p.neg {
 		sign = -1
@@ -242,30 +284,53 @@ func (p Period) AddTo(t time.Time) time.Time {
 		t = t.AddDate(years, months, days)
 	}
 
-	timeNanos := sign * (p.hours*int64(time.Hour) +
-		p.minutes*int64(time.Minute) +
-		p.seconds*int64(time.Second) +
-		p.fracNanos)
-	if timeNanos != 0 {
-		t = t.Add(time.Duration(timeNanos))
+	timeDur := p.timeDuration(sign)
+	if timeDur != 0 {
+		t = t.Add(timeDur)
 	}
 	return t
 }
 
-// DurationApprox converts the period into an approximate time.Duration using the
-// mean Gregorian year (365.2425 days) and month (1/12 year).
-func (p Period) DurationApprox() time.Duration {
-	totalSecs := p.years*secondsPerYear +
-		p.months*secondsPerMonth +
-		p.weeks*secondsPerWeek +
-		p.days*secondsPerDay +
-		p.hours*secondsPerHour +
-		p.minutes*secondsPerMin +
-		p.seconds
-
-	nanos := totalSecs*int64(time.Second) + p.fracNanos
-	if p.neg {
-		nanos = -nanos
+func (p Period) timeDuration(sign int64) time.Duration {
+	if p.hours == 0 && p.minutes == 0 && p.seconds == 0 && p.fracNanos == 0 {
+		return 0
 	}
-	return time.Duration(nanos)
+	total := new(big.Int)
+	addScaledBig(total, p.hours, int64(time.Hour))
+	addScaledBig(total, p.minutes, int64(time.Minute))
+	addScaledBig(total, p.seconds, int64(time.Second))
+	total.Add(total, big.NewInt(p.fracNanos))
+	if sign < 0 {
+		total.Neg(total)
+	}
+	return time.Duration(clampBigIntToInt64(total))
+}
+
+func addScaledBig(acc *big.Int, val, factor int64) {
+	if val == 0 {
+		return
+	}
+	term := new(big.Int).Mul(big.NewInt(val), big.NewInt(factor))
+	acc.Add(acc, term)
+}
+
+// DurationApprox converts the period into an approximate time.Duration using the
+// mean Gregorian year (365.2425 days) and month (1/12 year). Values outside the
+// int64 nanosecond range are saturated to math.MinInt64 / math.MaxInt64.
+func (p Period) DurationApprox() time.Duration {
+	totalSecs := new(big.Int)
+	addScaledBig(totalSecs, p.years, secondsPerYear)
+	addScaledBig(totalSecs, p.months, secondsPerMonth)
+	addScaledBig(totalSecs, p.weeks, secondsPerWeek)
+	addScaledBig(totalSecs, p.days, secondsPerDay)
+	addScaledBig(totalSecs, p.hours, secondsPerHour)
+	addScaledBig(totalSecs, p.minutes, secondsPerMin)
+	totalSecs.Add(totalSecs, big.NewInt(p.seconds))
+
+	nanos := new(big.Int).Mul(totalSecs, big.NewInt(int64(time.Second)))
+	nanos.Add(nanos, big.NewInt(p.fracNanos))
+	if p.neg {
+		nanos.Neg(nanos)
+	}
+	return time.Duration(clampBigIntToInt64(nanos))
 }

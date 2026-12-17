@@ -6,6 +6,7 @@ package gabs
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -21,8 +22,8 @@ var (
 	ErrInvalidPath = errors.New("invalid path")
 	// ErrOutOfBounds indicates an array index is outside the bounds of a slice.
 	ErrOutOfBounds = errors.New("out of bounds")
-
-	errRootArrayAppend = errors.New("unable to append new array index at root of path")
+	// ErrRootArrayAppend indicates an attempt to append to an array at the root of a path.
+	ErrRootArrayAppend = errors.New("unable to append new array index at root of path")
 )
 
 // Container wraps a dynamic structured value.
@@ -71,12 +72,6 @@ func DotPathToSlice(path string) []string {
 	return parts
 }
 
-func escapeSegment(seg string) string {
-	seg = strings.ReplaceAll(seg, "~", "~0")
-	seg = strings.ReplaceAll(seg, ".", "~1")
-	return seg
-}
-
 // S is a shorthand alias for Search.
 func (g *Container) S(hierarchy ...string) *Container {
 	return g.Search(hierarchy...)
@@ -99,27 +94,25 @@ func (g *Container) Search(hierarchy ...string) *Container {
 		case map[string]any:
 			val, ok := cur[seg]
 			if !ok {
-				if seg == "*" {
-					var res []any
-					for _, v := range cur {
-						sub := Wrap(v).Search(hierarchy[i+1:]...)
-						if sub != nil {
-							res = append(res, sub.Data())
-						}
-					}
-					return &Container{object: res}
-				}
 				return nil
 			}
 			obj = val
 		case []any:
 			if seg == "*" {
-				res := make([]any, 0, len(cur))
-				for _, elem := range cur {
-					sub := Wrap(elem).Search(hierarchy[i+1:]...)
-					if sub != nil {
-						res = append(res, sub.Data())
+				var res []any
+				if i+1 >= len(hierarchy) {
+					res = cur
+				} else {
+					res = make([]any, 0, len(cur))
+					for _, elem := range cur {
+						sub := Wrap(elem).Search(hierarchy[i+1:]...)
+						if sub != nil {
+							res = append(res, sub.Data())
+						}
 					}
+				}
+				if len(res) == 0 {
+					return nil
 				}
 				return &Container{object: res}
 			}
@@ -186,7 +179,7 @@ func (g *Container) Set(value any, hierarchy ...string) (*Container, error) {
 		case []any:
 			if seg == "-" {
 				if updateParent == nil {
-					return nil, errRootArrayAppend
+					return nil, ErrRootArrayAppend
 				}
 				if isLast {
 					updated := append(node, value)
@@ -205,10 +198,13 @@ func (g *Container) Set(value any, hierarchy ...string) (*Container, error) {
 
 			idx, err := strconv.Atoi(seg)
 			if err != nil {
-				return nil, ErrPathCollision
+				return nil, fmt.Errorf("failed to resolve path segment '%v': found array but segment value '%v' could not be parsed into array index: %v", i, seg, err)
 			}
-			if idx < 0 || idx >= len(node) {
-				return nil, ErrOutOfBounds
+			if idx < 0 {
+				return nil, fmt.Errorf("failed to resolve path segment '%v': found array but index '%v' is invalid", i, seg)
+			}
+			if idx >= len(node) {
+				return nil, fmt.Errorf("failed to resolve path segment '%v': found array but index '%v' exceeded target array size of '%v'", i, seg, len(node))
 			}
 			if isLast {
 				node[idx] = value
@@ -216,15 +212,12 @@ func (g *Container) Set(value any, hierarchy ...string) (*Container, error) {
 			}
 			next := node[idx]
 			if next == nil {
-				child := map[string]any{}
-				node[idx] = child
-				next = child
-			} else {
-				switch next.(type) {
-				case map[string]any, []any:
-				default:
-					return nil, ErrPathCollision
-				}
+				return nil, fmt.Errorf("failed to resolve path segment '%v': field '%v' was not found", i, seg)
+			}
+			switch next.(type) {
+			case map[string]any, []any:
+			default:
+				return nil, ErrPathCollision
 			}
 			s := node
 			at := idx
@@ -286,9 +279,15 @@ func (g *Container) Delete(hierarchy ...string) error {
 		delete(node, last)
 		return nil
 	case []any:
+		if len(hierarchy) < 2 {
+			return errors.New("unable to delete array index at root of path")
+		}
 		idx, err := strconv.Atoi(last)
-		if err != nil || idx < 0 || idx >= len(node) {
-			return ErrNotFound
+		if err != nil {
+			return fmt.Errorf("failed to parse array index '%v': %v", last, err)
+		}
+		if idx < 0 || idx >= len(node) {
+			return ErrOutOfBounds
 		}
 		updated := make([]any, 0, len(node)-1)
 		updated = append(updated, node[:idx]...)
@@ -327,23 +326,25 @@ func defaultMergeCollision(dest, src any) any {
 
 // MergeFn merges source into g. Nested objects are merged recursively, and
 // key collisions where at least one side is not a map are resolved via collisionFn.
+// If source is nil or does not wrap a map[string]any, MergeFn is a no-op.
 func (g *Container) MergeFn(source *Container, collisionFn func(destination, source any) any) error {
-	if source == nil || source.object == nil {
+	srcMap, srcOK := source.Data().(map[string]any)
+	if !srcOK {
 		return nil
 	}
 	if g == nil {
 		return ErrNotObj
 	}
-	if g.object == nil {
-		g.object = cloneValue(source.object)
+	if len(srcMap) == 0 {
 		return nil
+	}
+	if g.object == nil {
+		g.object = map[string]any{}
 	}
 
 	destMap, destOK := g.object.(map[string]any)
-	srcMap, srcOK := source.object.(map[string]any)
-	if !destOK || !srcOK {
-		g.object = collisionFn(g.object, cloneValue(source.object))
-		return nil
+	if !destOK {
+		return ErrPathCollision
 	}
 
 	mergeMaps(destMap, srcMap, collisionFn)
@@ -418,22 +419,21 @@ func flattenInto(v any, prefix string, includeEmpty bool, out map[string]any) {
 	switch cur := v.(type) {
 	case map[string]any:
 		if len(cur) == 0 {
-			if includeEmpty && prefix != "" {
+			if includeEmpty {
 				out[prefix] = struct{}{}
 			}
 			return
 		}
 		for k, val := range cur {
-			seg := escapeSegment(k)
-			next := seg
+			next := k
 			if prefix != "" {
-				next = prefix + "." + seg
+				next = prefix + "." + k
 			}
 			flattenInto(val, next, includeEmpty, out)
 		}
 	case []any:
 		if len(cur) == 0 {
-			if includeEmpty && prefix != "" {
+			if includeEmpty {
 				out[prefix] = []struct{}{}
 			}
 			return
@@ -447,9 +447,7 @@ func flattenInto(v any, prefix string, includeEmpty bool, out map[string]any) {
 			flattenInto(val, next, includeEmpty, out)
 		}
 	default:
-		if prefix != "" {
-			out[prefix] = v
-		}
+		out[prefix] = v
 	}
 }
 

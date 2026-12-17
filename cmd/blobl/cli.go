@@ -105,7 +105,8 @@ Commands:
 `, bufio.MaxScanTokenSize)
 	}
 
-	if err := fs.Parse(args); err != nil {
+	posArgs, err := parseInterleavedFlags(fs, args, true)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
@@ -116,9 +117,12 @@ Commands:
 		return err
 	}
 
-	posArgs := fs.Args()
 	if len(posArgs) > 0 && posArgs[0] == "server" {
 		return a.runServerCmd(posArgs[1:])
+	}
+
+	if len(posArgs) > 1 {
+		return fmt.Errorf("unexpected extra argument %q", posArgs[1])
 	}
 
 	var mappingArg string
@@ -126,6 +130,36 @@ Commands:
 		mappingArg = posArgs[0]
 	}
 	return run(cfg, mappingArg, a.stdout, a.stderr)
+}
+
+// parseInterleavedFlags parses flags with fs even when they appear after
+// positional arguments. When stopAtSubcommand is true and the first positional
+// argument is "server", remaining arguments are returned unparsed for the
+// subcommand's own FlagSet.
+func parseInterleavedFlags(fs *flag.FlagSet, args []string, stopAtSubcommand bool) ([]string, error) {
+	var posArgs []string
+	cur := args
+	for len(cur) > 0 {
+		if err := fs.Parse(cur); err != nil {
+			return nil, err
+		}
+		rem := fs.Args()
+		if len(rem) == 0 {
+			break
+		}
+		consumed := len(cur) - len(rem)
+		if consumed > 0 && cur[consumed-1] == "--" {
+			posArgs = append(posArgs, rem...)
+			break
+		}
+		if stopAtSubcommand && len(posArgs) == 0 && rem[0] == "server" {
+			posArgs = append(posArgs, rem...)
+			break
+		}
+		posArgs = append(posArgs, rem[0])
+		cur = rem[1:]
+	}
+	return posArgs, nil
 }
 
 func (a *app) runServerCmd(args []string) error {

@@ -68,10 +68,10 @@ func formatInto(b *strings.Builder, t time.Time, format string) {
 		}
 	doneFlags:
 
-		// Parse optional minimum field width
+		// Parse optional minimum field width (capped at 1024 to prevent memory exhaustion / int overflow)
 		width := 0
 		for i < len(format) && format[i] >= '0' && format[i] <= '9' {
-			width = width*10 + int(format[i]-'0')
+			width = min(width*10+int(format[i]-'0'), 1024)
 			i++
 		}
 
@@ -147,13 +147,22 @@ func formatInto(b *strings.Builder, t time.Time, format string) {
 			}
 			writeFormatted(strconv.Itoa(yr), '0', 2)
 		case 'C':
-			writeFormatted(strconv.Itoa(t.Year()/100), '0', 2)
+			c := t.Year() / 100
+			if t.Year() < 0 && c == 0 {
+				writeFormatted("-0", '0', 2)
+			} else {
+				writeFormatted(strconv.Itoa(c), '0', 2)
+			}
 		case 'G':
 			isoYear, _ := t.ISOWeek()
 			writeFormatted(strconv.Itoa(isoYear), '0', 4)
 		case 'g':
 			isoYear, _ := t.ISOWeek()
-			writeFormatted(strconv.Itoa(isoYear%100), '0', 2)
+			yr := isoYear % 100
+			if yr < 0 {
+				yr = -yr
+			}
+			writeFormatted(strconv.Itoa(yr), '0', 2)
 		case 'm':
 			writeFormatted(strconv.Itoa(int(t.Month())), '0', 2)
 		case 'b', 'h':
@@ -229,13 +238,21 @@ func formatInto(b *strings.Builder, t time.Time, format string) {
 		case 's':
 			writeFormatted(strconv.FormatInt(t.Unix(), 10), ' ', 0)
 		case 'Z':
-			name, _ := t.Zone()
-			writeFormatted(name, ' ', 0)
+			name, offset := t.Zone()
+			if name != "" {
+				writeFormatted(name, ' ', 0)
+			} else {
+				writeFormatted(formatOffset(offset, 0), '0', 0)
+			}
 		case 'z':
 			_, offset := t.Zone()
 			b.WriteString(formatOffset(offset, colons))
 		case 'c':
 			formatInto(b, t, "%a %b %e %H:%M:%S %Y")
+		case '+':
+			formatInto(b, t, "%a %b %e %H:%M:%S %Z %Y")
+		case 'v':
+			formatInto(b, t, "%e-%b-%Y")
 		case 'x', 'D':
 			formatInto(b, t, "%m/%d/%y")
 		case 'X', 'T':
@@ -281,16 +298,13 @@ func formatOffset(offsetSecs, colons int) string {
 }
 
 func swapASCII(s string) string {
-	out := []byte(s)
-	for i, c := range out {
-		switch {
-		case c >= 'a' && c <= 'z':
-			out[i] = c - ('a' - 'A')
-		case c >= 'A' && c <= 'Z':
-			out[i] = c + ('a' - 'A')
-		}
+	if len(s) == 0 {
+		return s
 	}
-	return string(out)
+	if s[min(1, len(s)-1)] < 'a' {
+		return strings.ToLower(s)
+	}
+	return strings.ToUpper(s)
 }
 
 //------------------------------------------------------------------------------
@@ -302,6 +316,7 @@ type parseState struct {
 
 	yearSet    bool
 	year       int
+	hasISOYear bool
 	centurySet bool
 	century    int
 	year2Set   bool
@@ -314,12 +329,13 @@ type parseState struct {
 	yearDaySet bool
 	yearDay    int
 
-	hour24Set bool
-	hour24    int
-	hour12Set bool
-	hour12    int
-	ampmSet   bool
-	isPM      bool
+	weekstart time.Weekday
+	week      int
+	weekday   int // 0 = unset, 1 = Sunday .. 7 = Saturday
+
+	hour    int
+	ampmSet bool
+	isPM    bool
 
 	minute int
 	second int
@@ -337,10 +353,11 @@ type parseState struct {
 // Parse parses a formatted timestamp string using strptime-style directives.
 func Parse(source, format string) (time.Time, error) {
 	st := parseState{
-		source: source,
-		format: format,
-		month:  1,
-		day:    1,
+		source:    source,
+		format:    format,
+		month:     1,
+		day:       1,
+		weekstart: time.Weekday(-1),
 	}
 
 	if err := st.parseFormat(format); err != nil {
@@ -366,13 +383,6 @@ func (st *parseState) parseFormat(format string) error {
 	for i := 0; i < len(format); {
 		if format[i] != '%' {
 			c := format[i]
-			if isASCIIWhitespace(c) {
-				for st.pos < len(st.source) && isASCIIWhitespace(st.source[st.pos]) {
-					st.pos++
-				}
-				i++
-				continue
-			}
 			if st.pos >= len(st.source) || st.source[st.pos] != c {
 				return st.errf("expected %q", c)
 			}
@@ -382,11 +392,7 @@ func (st *parseState) parseFormat(format string) error {
 		}
 
 		if i+1 >= len(format) {
-			if st.pos >= len(st.source) || st.source[st.pos] != '%' {
-				return st.errf("expected '%%'")
-			}
-			st.pos++
-			break
+			return st.errf(`stray "%%"`)
 		}
 
 		i++ // skip '%'
@@ -433,16 +439,31 @@ func (st *parseState) parseDirective(spec byte, colons int) error {
 		}
 		st.pos++
 	case 'n', 't':
+		start := st.pos
 		for st.pos < len(st.source) && isASCIIWhitespace(st.source[st.pos]) {
 			st.pos++
 		}
+		if st.pos == start {
+			return st.errf(`expected a space for "%%%c"`, spec)
+		}
+	case 'G':
+		st.hasISOYear = true
+		fallthrough
 	case 'Y':
+		sign := 1
+		if st.pos < len(st.source) && st.source[st.pos] == '-' {
+			sign = -1
+			st.pos++
+		}
 		v, err := st.readDigits(1, 4, false)
 		if err != nil {
 			return err
 		}
-		st.year = v
+		st.year = sign * v
 		st.yearSet = true
+	case 'g':
+		st.hasISOYear = true
+		fallthrough
 	case 'y':
 		v, err := st.readDigits(1, 2, false)
 		if err != nil {
@@ -451,6 +472,9 @@ func (st *parseState) parseDirective(spec byte, colons int) error {
 		st.year2 = v
 		st.year2Set = true
 	case 'C':
+		if st.pos < len(st.source) && st.source[st.pos] == '-' {
+			return st.errf(`negative century is not supported for "%%C"`)
+		}
 		v, err := st.readDigits(1, 2, false)
 		if err != nil {
 			return err
@@ -519,8 +543,7 @@ func (st *parseState) parseDirective(spec byte, colons int) error {
 		if v < 0 || v > 23 {
 			return st.errf("hour %d out of range", v)
 		}
-		st.hour24 = v
-		st.hour24Set = true
+		st.hour = v
 	case 'k':
 		v, err := st.readDigits(1, 2, true)
 		if err != nil {
@@ -529,8 +552,7 @@ func (st *parseState) parseDirective(spec byte, colons int) error {
 		if v < 0 || v > 23 {
 			return st.errf("hour %d out of range", v)
 		}
-		st.hour24 = v
-		st.hour24Set = true
+		st.hour = v
 	case 'I':
 		v, err := st.readDigits(1, 2, false)
 		if err != nil {
@@ -539,8 +561,7 @@ func (st *parseState) parseDirective(spec byte, colons int) error {
 		if v < 1 || v > 12 {
 			return st.errf("12-hour %d out of range", v)
 		}
-		st.hour12 = v
-		st.hour12Set = true
+		st.hour = v % 12
 	case 'l':
 		v, err := st.readDigits(1, 2, true)
 		if err != nil {
@@ -549,8 +570,7 @@ func (st *parseState) parseDirective(spec byte, colons int) error {
 		if v < 1 || v > 12 {
 			return st.errf("12-hour %d out of range", v)
 		}
-		st.hour12 = v
-		st.hour12Set = true
+		st.hour = v % 12
 	case 'M':
 		v, err := st.readDigits(1, 2, false)
 		if err != nil {
@@ -605,13 +625,17 @@ func (st *parseState) parseDirective(spec byte, colons int) error {
 			return st.errf("expected AM or PM")
 		}
 	case 'a':
-		if _, err := st.readName(shortWeekdays[:]); err != nil {
+		idx, err := st.readName(shortWeekdays[:])
+		if err != nil {
 			return err
 		}
+		st.weekday = idx + 1
 	case 'A':
-		if _, err := st.readName(longWeekdays[:]); err != nil {
+		idx, err := st.readName(longWeekdays[:])
+		if err != nil {
 			return err
 		}
+		st.weekday = idx + 1
 	case 'w':
 		v, err := st.readDigits(1, 1, false)
 		if err != nil {
@@ -620,6 +644,7 @@ func (st *parseState) parseDirective(spec byte, colons int) error {
 		if v < 0 || v > 6 {
 			return st.errf("weekday %d out of range", v)
 		}
+		st.weekday = v + 1
 	case 'u':
 		v, err := st.readDigits(1, 1, false)
 		if err != nil {
@@ -627,6 +652,46 @@ func (st *parseState) parseDirective(spec byte, colons int) error {
 		}
 		if v < 1 || v > 7 {
 			return st.errf("ISO weekday %d out of range", v)
+		}
+		st.weekday = v%7 + 1
+	case 'V':
+		v, err := st.readDigits(1, 2, false)
+		if err != nil {
+			return err
+		}
+		if v < 1 || v > 53 {
+			return st.errf("ISO week %d out of range", v)
+		}
+		st.week = v
+		st.weekstart = time.Thursday
+		if st.weekday == 0 {
+			st.weekday = 2
+		}
+	case 'U':
+		v, err := st.readDigits(1, 2, false)
+		if err != nil {
+			return err
+		}
+		if v < 0 || v > 53 {
+			return st.errf("week %d out of range", v)
+		}
+		st.week = v
+		st.weekstart = time.Sunday
+		if st.weekday == 0 {
+			st.weekday = 1
+		}
+	case 'W':
+		v, err := st.readDigits(1, 2, false)
+		if err != nil {
+			return err
+		}
+		if v < 0 || v > 53 {
+			return st.errf("week %d out of range", v)
+		}
+		st.week = v
+		st.weekstart = time.Monday
+		if st.weekday == 0 {
+			st.weekday = 2
 		}
 	case 's':
 		v, err := st.readSignedInt64()
@@ -641,6 +706,10 @@ func (st *parseState) parseDirective(spec byte, colons int) error {
 		return st.readZoneName()
 	case 'c':
 		return st.parseFormat("%a %b %e %H:%M:%S %Y")
+	case '+':
+		return st.parseFormat("%a %b %e %H:%M:%S %Z %Y")
+	case 'v':
+		return st.parseFormat("%e-%b-%Y")
 	case 'x', 'D':
 		return st.parseFormat("%m/%d/%y")
 	case 'X', 'T':
@@ -790,27 +859,32 @@ func (st *parseState) readOffset(colons int) error {
 }
 
 func (st *parseState) readZoneName() error {
-	start := st.pos
-	for st.pos < len(st.source) {
-		c := st.source[st.pos]
-		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '-' || c == '+' {
-			st.pos++
-			continue
-		}
-		break
+	if st.pos >= len(st.source) {
+		return st.errf(`cannot parse "%%Z"`)
 	}
-	if st.pos == start {
-		return st.errf("expected timezone name")
+	start := st.pos
+	if st.source[st.pos] == '+' || st.source[st.pos] == '-' {
+		for st.pos++; st.pos < len(st.source); st.pos++ {
+			if st.source[st.pos] < '0' || st.source[st.pos] > '9' {
+				break
+			}
+		}
+	} else if st.pos+4 <= len(st.source) && (st.source[st.pos:st.pos+4] == "ChST" || st.source[st.pos:st.pos+4] == "MeST") {
+		st.pos += 4
+	} else {
+		for ; st.pos < len(st.source); st.pos++ {
+			if st.source[st.pos] < 'A' || st.source[st.pos] > 'Z' {
+				break
+			}
+		}
 	}
 	name := st.source[start:st.pos]
+	parsed, err := time.ParseInLocation("MST", name, time.UTC)
+	if err != nil {
+		return st.errf(`cannot parse "%%Z"`)
+	}
 	st.zoneName = name
-	if name == "UTC" || name == "GMT" || name == "Z" {
-		st.loc = time.UTC
-		return nil
-	}
-	if loc, err := time.LoadLocation(name); err == nil {
-		st.loc = loc
-	}
+	st.loc = parsed.Location()
 	return nil
 }
 
@@ -830,50 +904,84 @@ func (st *parseState) buildTime() (time.Time, error) {
 	}
 
 	if st.unixSet {
+		if st.hasISOYear {
+			return time.Time{}, st.errf(`use "%%Y" to parse non-ISO year`)
+		}
 		return time.Unix(st.unixSec, int64(st.nsec)).In(loc), nil
 	}
 
-	year := 0
+	year := 1900
 	switch {
 	case st.yearSet:
 		year = st.year
 	case st.year2Set:
-		if st.centurySet {
-			year = st.century*100 + st.year2
-		} else if st.year2 >= 69 {
+		if st.year2 >= 69 {
 			year = 1900 + st.year2
 		} else {
 			year = 2000 + st.year2
 		}
-	case st.centurySet:
-		year = st.century * 100
+	}
+	if st.centurySet {
+		year = st.century*100 + year%100
 	}
 
-	hour := st.hour24
-	if !st.hour24Set && st.hour12Set {
-		hour = st.hour12 % 12
-		if st.ampmSet && st.isPM {
+	hour := st.hour
+	if st.ampmSet {
+		hour %= 12
+		if st.isPM {
 			hour += 12
 		}
 	}
 
-	if st.yearDaySet && !st.monthSet && !st.daySet {
+	switch {
+	case st.daySet:
+		if st.hasISOYear {
+			return time.Time{}, st.errf(`use "%%Y" to parse non-ISO year`)
+		}
+		t := time.Date(year, time.Month(st.month), st.day, hour, st.minute, st.second, st.nsec, loc)
+		// Reject invalid calendar dates such as Feb 30 (which time.Date normalizes).
+		if st.monthSet && int(t.Month()) != st.month {
+			return time.Time{}, st.errf("day %d out of range for month %d", st.day, st.month)
+		}
+		if t.Day() != st.day {
+			return time.Time{}, st.errf("day %d out of range for month %d", st.day, st.month)
+		}
+		return t, nil
+	case st.yearDaySet:
+		if st.hasISOYear {
+			return time.Time{}, st.errf(`use "%%Y" to parse non-ISO year for "%%j"`)
+		}
 		t := time.Date(year, time.January, 1, hour, st.minute, st.second, st.nsec, loc).AddDate(0, 0, st.yearDay-1)
 		if t.Year() != year {
 			return time.Time{}, st.errf("day of year %d out of range for year %d", st.yearDay, year)
 		}
 		return t, nil
+	case st.hasISOYear || st.weekstart >= time.Sunday:
+		weekstart := st.weekstart
+		week := st.week
+		weekday := st.weekday
+		if st.hasISOYear && weekstart < time.Sunday {
+			weekstart, week = time.Thursday, 1
+			if weekday == 0 {
+				weekday = 2
+			}
+		}
+		if (weekstart == time.Thursday) != st.hasISOYear {
+			if st.hasISOYear {
+				return time.Time{}, st.errf(`use "%%Y" to parse non-ISO year for "%%U" or "%%W"`)
+			}
+			return time.Time{}, st.errf(`use "%%G" to parse ISO year for "%%V"`)
+		}
+		if weekstart > time.Sunday && weekday == 1 {
+			week++
+		}
+		t0 := time.Date(year, time.January, -int(weekstart), 0, 0, 0, 0, time.UTC)
+		return time.Date(year, time.January,
+			week*7-int(weekstart)-int(t0.Weekday())+weekday-1,
+			hour, st.minute, st.second, st.nsec, loc), nil
+	default:
+		return time.Date(year, time.Month(st.month), 1, hour, st.minute, st.second, st.nsec, loc), nil
 	}
-
-	t := time.Date(year, time.Month(st.month), st.day, hour, st.minute, st.second, st.nsec, loc)
-	// Reject invalid calendar dates such as Feb 30 (which time.Date normalizes).
-	if st.monthSet && int(t.Month()) != st.month {
-		return time.Time{}, st.errf("day %d out of range for month %d", st.day, st.month)
-	}
-	if st.daySet && t.Day() != st.day {
-		return time.Time{}, st.errf("day %d out of range for month %d", st.day, st.month)
-	}
-	return t, nil
 }
 
 func isASCIIWhitespace(c byte) bool {

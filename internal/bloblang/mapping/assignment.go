@@ -186,7 +186,7 @@ func (j *JSONAssignment) Apply(val any, ctx AssignmentContext) error {
 		}
 	} else {
 		_, err := gObj.Set(val, j.path...)
-		if err != nil && err.Error() == "unable to append new array index at root of path" {
+		if errors.Is(err, gabs.ErrRootArrayAppend) {
 			if s, ok := (*ctx.Value).([]any); ok {
 				newPath := make([]string, len(j.path))
 				copy(newPath, j.path)

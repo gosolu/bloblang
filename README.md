@@ -93,6 +93,16 @@ blobl server
 - `github.com/gosolu/bloblang/cmd/blobl` — standalone `blobl` CLI and local web playground
 - `internal/...` — parser, query engine, mapping executor, compression codecs, and supporting utilities
 
+## Differences from Upstream Benthos
+
+To minimize third-party dependencies, this module replaces several upstream helper libraries with internal pure-Go implementations (keeping only `github.com/klauspost/compress` for compression codecs and `github.com/xeipuuv/gojsonschema` for JSON schema validation, plus `stretchr/testify` for tests). Notable differences from Benthos `v4.86.0`:
+
+- **Removed features:** `parse_yaml`, `format_yaml`, and the `lz4` compression algorithm are not included.
+- **`pgzip`:** Uses Go's standard `compress/gzip` rather than `klauspost/pgzip` (single-threaded, wire-compatible gzip).
+- **`ts_strptime`:** Rejects invalid calendar dates (e.g., Feb 30 or day 366 in a non-leap year) instead of silently normalizing them into the next month/year.
+- **`capitalize`:** Uses a pure-Go Unicode title-casing implementation instead of `golang.org/x/text/cases.Title`; word boundaries differ slightly on digit-prefixed words (e.g. `1st` stays `1st`) and underscores (`hello_world` becomes `Hello_World`).
+- **`blobl server`:** Hardened for local-only use with `Host` header validation, `Origin` checks, `Content-Type: application/json` enforcement on `/execute`, a 10 MiB request body limit, and `ReadHeaderTimeout`.
+
 ## License
 
 MIT License — see [LICENSE](./LICENSE). Original implementation Copyright Redpanda Data, Inc.

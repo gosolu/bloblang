@@ -14,7 +14,7 @@ func TestDotPathToSlice(t *testing.T) {
 }
 
 func TestSearchAndExists(t *testing.T) {
-	c, err := ParseJSON([]byte(`{"a":{"b":1,"nullField":null},"arr":[{"x":10},{"x":20}]}`))
+	c, err := ParseJSON([]byte(`{"a":{"b":1,"nullField":null},"arr":[{"x":10},{"x":20}],"empty":[]}`))
 	require.NoError(t, err)
 
 	assert.Equal(t, float64(1), c.S("a", "b").Data())
@@ -24,6 +24,18 @@ func TestSearchAndExists(t *testing.T) {
 	assert.Nil(t, c.S("a", "missing").Data())
 	assert.Equal(t, float64(20), c.Search("arr", "1", "x").Data())
 	assert.Equal(t, []any{float64(10), float64(20)}, c.Search("arr", "*", "x").Data())
+
+	// Wildcard '*' only applies to arrays, never maps (must not iterate maps randomly).
+	assert.Nil(t, c.Search("a", "*"))
+	assert.False(t, c.Exists("a", "*"))
+
+	// Literal "*" key in a map still resolves normally.
+	withStar := Wrap(map[string]any{"*": "literal"})
+	assert.Equal(t, "literal", withStar.Search("*").Data())
+
+	// Empty wildcard matches return nil (not found), matching upstream gabs.
+	assert.Nil(t, c.Search("empty", "*"))
+	assert.Nil(t, c.Search("arr", "*", "missing"))
 }
 
 func TestSetAndDelete(t *testing.T) {
@@ -47,12 +59,38 @@ func TestSetAndDelete(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []any{"first", "second"}, arrObj.S("items").Data())
 
-	// Root array append returns specific sentinel error expected by mapping assignment
+	// Non-numeric array segment returns descriptive error, not ErrPathCollision
+	_, err = arrObj.Set("bad", "items", "notanindex")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrPathCollision)
+	assert.Contains(t, err.Error(), "could not be parsed into array index")
+
+	// Out-of-bounds and negative array index errors
+	_, err = arrObj.Set("bad", "items", "-1")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is invalid")
+	_, err = arrObj.Set("bad", "items", "99")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeded target array size")
+
+	// Traversing through a nil array element errors instead of auto-creating an object
+	nilElem := Wrap(map[string]any{"items": []any{nil}})
+	_, err = nilElem.Set("v", "items", "0", "k")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "was not found")
+
+	// Root array append returns sentinel error expected by mapping assignment
 	rootArr := Wrap([]any{"first"})
 	_, err = rootArr.Set("second", "-")
-	require.EqualError(t, err, "unable to append new array index at root of path")
+	require.ErrorIs(t, err, ErrRootArrayAppend)
 
-	// Delete map key and slice element
+	// Deleting from a root array fails, matching upstream gabs
+	err = rootArr.Delete("0")
+	require.Error(t, err)
+	assert.EqualError(t, err, "unable to delete array index at root of path")
+	assert.Equal(t, []any{"first"}, rootArr.Data())
+
+	// Delete map key and nested slice element
 	require.NoError(t, c.Delete("a", "b"))
 	assert.False(t, c.Exists("a", "b"))
 
@@ -82,6 +120,24 @@ func TestMergeAndMergeFn(t *testing.T) {
 	require.NoError(t, assigned.MergeFn(Wrap(map[string]any{"a": 1, "b": 2}), assigner))
 	require.NoError(t, assigned.MergeFn(Wrap(map[string]any{"b": 99, "c": 3}), assigner))
 	assert.Equal(t, map[string]any{"a": 1, "b": 99, "c": 3}, assigned.Data())
+
+	// Merging a non-map source is a no-op (matching upstream gabs).
+	target := Wrap(map[string]any{"k": 1})
+	require.NoError(t, target.Merge(Wrap(5)))
+	require.NoError(t, target.Merge(Wrap("hello")))
+	require.NoError(t, target.Merge(Wrap([]any{1, 2})))
+	require.NoError(t, target.Merge(Wrap(nil)))
+	require.NoError(t, target.Merge(nil))
+	assert.Equal(t, map[string]any{"k": 1}, target.Data())
+
+	// MergeFn with non-map source is also a no-op.
+	require.NoError(t, target.MergeFn(Wrap(5), assigner))
+	assert.Equal(t, map[string]any{"k": 1}, target.Data())
+
+	// Merging a map into a non-map destination returns ErrPathCollision.
+	nonMapDest := Wrap(42)
+	err := nonMapDest.Merge(Wrap(map[string]any{"a": 1}))
+	require.ErrorIs(t, err, ErrPathCollision)
 }
 
 func TestFlatten(t *testing.T) {
@@ -103,6 +159,25 @@ func TestFlatten(t *testing.T) {
 		"foo.2.bar": "2",
 		"foo.3.bar": []struct{}{},
 	}, flatEmpty)
+
+	// Keys containing '.' and '~' must NOT be escaped (matches upstream gabs).
+	special, err := ParseJSON([]byte(`{"a.b":{"c":1},"t~x":2}`))
+	require.NoError(t, err)
+	flatSpecial, err := special.Flatten()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{
+		"a.b.c": float64(1),
+		"t~x":   float64(2),
+	}, flatSpecial)
+
+	// Empty root objects/arrays in FlattenIncludeEmpty.
+	emptyObj, err := Wrap(map[string]any{}).FlattenIncludeEmpty()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"": struct{}{}}, emptyObj)
+
+	emptyArr, err := Wrap([]any{}).FlattenIncludeEmpty()
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"": []struct{}{}}, emptyArr)
 }
 
 func TestJSONEncoding(t *testing.T) {

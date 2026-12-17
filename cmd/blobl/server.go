@@ -10,12 +10,15 @@ import (
 	"html/template"
 	"io/fs"
 	"log"
+	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -51,6 +54,9 @@ type fileSync struct {
 	writeBack   bool
 	mappingFile string
 	inputFile   string
+
+	stop      chan struct{}
+	closeOnce sync.Once
 }
 
 func newFileSync(inputFile, mappingFile string, writeBack bool) *fileSync {
@@ -85,16 +91,31 @@ func newFileSync(inputFile, mappingFile string, writeBack bool) *fileSync {
 	}
 
 	if writeBack {
+		f.stop = make(chan struct{})
 		go func() {
 			t := time.NewTicker(time.Second * 5)
+			defer t.Stop()
 			for {
-				<-t.C
-				f.write()
+				select {
+				case <-t.C:
+					f.write()
+				case <-f.stop:
+					return
+				}
 			}
 		}()
 	}
 
 	return f
+}
+
+func (f *fileSync) close() {
+	f.closeOnce.Do(func() {
+		if f.stop != nil {
+			close(f.stop)
+		}
+		f.write()
+	})
 }
 
 func (f *fileSync) update(input, mapping string) {
@@ -149,19 +170,79 @@ type serverConfig struct {
 	write       bool
 }
 
-func runServer(cfg serverConfig) error {
-	fSync := newFileSync(cfg.inputFile, cfg.mappingFile, cfg.write)
-	defer fSync.write()
+const maxExecuteBodyBytes = 10 << 20 // 10 MiB
 
+func isAllowedHost(reqHost, bindHost string) bool {
+	if reqHost == "" {
+		return false
+	}
+	host := reqHost
+	if h, _, err := net.SplitHostPort(reqHost); err == nil {
+		host = h
+	} else {
+		// Reject unbracketed IPv6 or malformed host:port values, allow bracketed IPv6 without port.
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
+		} else if strings.Contains(host, ":") {
+			return false
+		}
+	}
+	host = strings.ToLower(host)
+	switch host {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	bind := strings.ToLower(strings.Trim(bindHost, "[]"))
+	if bind != "" && bind != "0.0.0.0" && bind != "::" && host == bind {
+		return true
+	}
+	return false
+}
+
+func isAllowedOrigin(origin, reqHost string) bool {
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return strings.EqualFold(u.Host, reqHost)
+}
+
+func newServerHandler(cfg serverConfig, fSync *fileSync) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/execute", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isAllowedOrigin(r.Header.Get("Origin"), r.Host) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxExecuteBodyBytes)
 		req := struct {
 			Mapping string `json:"mapping"`
 			Input   string `json:"input"`
 		}{}
 		dec := json.NewDecoder(r.Body)
 		if err := dec.Decode(&req); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -179,6 +260,7 @@ func runServer(cfg serverConfig) error {
 				http.Error(w, err.Error(), http.StatusBadGateway)
 				return
 			}
+			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(resBytes)
 		}()
 
@@ -217,6 +299,21 @@ func runServer(cfg serverConfig) error {
 		}
 	})
 
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedHost(r.Host, cfg.host) {
+			http.Error(w, "invalid Host header", http.StatusForbidden)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func runServer(cfg serverConfig) error {
+	fSync := newFileSync(cfg.inputFile, cfg.mappingFile, cfg.write)
+	defer fSync.close()
+
+	handler := newServerHandler(cfg, fSync)
+
 	host, port := cfg.host, cfg.port
 	bindAddress := host + ":" + port
 
@@ -232,8 +329,9 @@ func runServer(cfg serverConfig) error {
 	log.Printf("WARNING: This server is intended for local debugging and experimentation purposes, bloblang has the ability to expose environment variables and file contents, do not expose this server to the internet")
 
 	server := http.Server{
-		Addr:    bindAddress,
-		Handler: mux,
+		Addr:              bindAddress,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {

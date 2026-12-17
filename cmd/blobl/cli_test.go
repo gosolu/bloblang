@@ -64,3 +64,28 @@ func TestBloblCLIHelp(t *testing.T) {
 	require.NoError(t, app.Run([]string{"blobl", "server", "--help"}))
 	assert.Contains(t, stderr.String(), "blobl server [flags]")
 }
+
+func TestBloblCLIInterleavedFlags(t *testing.T) {
+	dir := t.TempDir()
+	inputFile := filepath.Join(dir, "in.jsonl")
+	require.NoError(t, os.WriteFile(inputFile, []byte("{\"msg\":\"hi\"}\n"), 0o644))
+
+	var stdout, stderr bytes.Buffer
+	app := newApp(&stdout, &stderr)
+	err := app.Run([]string{
+		"blobl",
+		`root.msg = this.msg.uppercase()`,
+		"-i", inputFile,
+		"--pretty",
+	})
+	require.NoError(t, err)
+	assert.Empty(t, stderr.String())
+	assert.Equal(t, "{\n  \"msg\": \"HI\"\n}\n", stdout.String())
+
+	// Unexpected extra positional argument returns an error.
+	stdout.Reset()
+	stderr.Reset()
+	err = app.Run([]string{"blobl", "root = this", "extra"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unexpected extra argument")
+}

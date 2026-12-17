@@ -1,6 +1,7 @@
 package period
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -21,6 +22,21 @@ func TestParseAndDurationApprox(t *testing.T) {
 		{input: "P2W", want: int64(14 * 24 * time.Hour)},
 		{input: "-PT1M30S", want: int64(-90 * time.Second)},
 		{input: "+P1D", want: int64(24 * time.Hour)},
+		// Negative per-component signs
+		{input: "P-1D", want: int64(-24 * time.Hour)},
+		{input: "PT-30M", want: int64(-30 * time.Minute)},
+		{input: "PT-0.5S", want: int64(-500 * time.Millisecond)},
+		{input: "-P-1D", want: int64(24 * time.Hour)},
+		{input: "P-1.5D", want: int64(-36 * time.Hour)},
+		{input: "P1Y-2M", want: int64((secondsPerYear - 2*secondsPerMonth) * int64(time.Second))},
+		// Out-of-order components (accepted by rickb777/period)
+		{input: "P1D2Y", want: int64((secondsPerDay + 2*secondsPerYear) * int64(time.Second))},
+		{input: "PT1S2H", want: int64(2*time.Hour + time.Second)},
+		// Overflow saturation (must not wrap around to negative)
+		{input: "P300Y", want: math.MaxInt64},
+		{input: "-P300Y", want: math.MinInt64},
+		{input: "PT3000000H", want: math.MaxInt64},
+		{input: "-PT3000000H", want: math.MinInt64},
 	}
 
 	for _, tc := range tests {
@@ -41,8 +57,9 @@ func TestParseErrors(t *testing.T) {
 		{input: "", errPart: "expected 'P' period mark at the start"},
 		{input: "P", errPart: "empty period"},
 		{input: "PT", errPart: "empty time section"},
-		{input: "P1D2Y", errPart: "'Y' designator cannot occur here"},
-		{input: "PT1S2H", errPart: "'H' designator cannot occur here"},
+		{input: "P1Y2Y", errPart: "'Y' designator cannot occur more than once"},
+		{input: "PT1H2H", errPart: "'H' designator cannot occur more than once"},
+		{input: "PT1D", errPart: "'D' designator cannot occur here"},
 	}
 
 	for _, tc := range tests {
@@ -66,4 +83,33 @@ func TestAddToAndNegate(t *testing.T) {
 	expected := time.Date(2021, 3, 4, 4, 5, 6, 0, time.UTC)
 	assert.Equal(t, expected, complexP.AddTo(start))
 	assert.Equal(t, start, complexP.Negate().AddTo(expected))
+
+	// Negative components with AddTo
+	negDay, err := Parse("P-1D")
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2019, 12, 31, 0, 0, 0, 0, time.UTC), negDay.AddTo(start))
+
+	negMin, err := Parse("PT-30M")
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2019, 12, 31, 23, 30, 0, 0, time.UTC), negMin.AddTo(start))
+
+	// Fractional calendar fields use whole-period approximate duration (matching rickb777/period).
+	fracMonth, err := Parse("P1.5M")
+	require.NoError(t, err)
+	assert.Equal(t, start.Add(fracMonth.DurationApprox()), fracMonth.AddTo(start))
+
+	// DST transition in non-UTC location: P1D preserves wall-clock time via AddDate,
+	// whereas PT24H adds 24 exact hours.
+	ny, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	// 2023-03-12 is spring-forward day in America/New_York (02:00 -> 03:00).
+	beforeDST := time.Date(2023, 3, 12, 0, 30, 0, 0, ny)
+
+	p1d, err := Parse("P1D")
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2023, 3, 13, 0, 30, 0, 0, ny), p1d.AddTo(beforeDST))
+
+	pt24h, err := Parse("PT24H")
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2023, 3, 13, 1, 30, 0, 0, ny), pt24h.AddTo(beforeDST))
 }

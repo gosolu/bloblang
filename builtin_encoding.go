@@ -12,7 +12,7 @@ func init() {
 		NewPluginSpec().
 			Category(query.MethodCategoryEncoding).
 			Description(`Compresses a string or byte array using the specified compression algorithm. Returns compressed data as bytes. Useful for reducing payload size before transmission or storage.`).Version("4.12.0").
-			Param(NewStringParam("algorithm").Description("The compression algorithm: `flate`, `gzip`, `pgzip` (parallel gzip), `snappy`, `zlib`, or `zstd`.")).
+			Param(NewStringParam("algorithm").Description("The compression algorithm: `flate`, `gzip`, `pgzip` (standard gzip), `snappy`, `zlib`, or `zstd`.")).
 			Param(NewInt64Param("level").Description("Compression level (default: -1 for default compression). Higher values increase compression ratio but use more CPU. Range and effect varies by algorithm.").Default(-1)).
 			Example("Compress and encode for safe transmission", `root.compressed = content().bytes().compress("gzip").encode("base64")`,
 				[2]string{
@@ -50,7 +50,7 @@ root.snappy_size = content().compress("snappy").length()`,
 		NewPluginSpec().
 			Category(query.MethodCategoryEncoding).
 			Description(`Decompresses a byte array using the specified decompression algorithm. Returns decompressed data as bytes. Use with data that was previously compressed using the corresponding algorithm.`).Version("4.12.0").
-			Param(NewStringParam("algorithm").Description("The decompression algorithm: `gzip`, `pgzip` (parallel gzip), `zlib`, `bzip2`, `flate`, `snappy`, or `zstd`.")).
+			Param(NewStringParam("algorithm").Description("The decompression algorithm: `gzip`, `pgzip` (standard gzip), `zlib`, `bzip2`, `flate`, `snappy`, or `zstd`.")).
 			Example("Decompress base64-encoded compressed data", `root = this.compressed.decode("base64").decompress("gzip")`,
 				[2]string{
 					`{"compressed":"H4sIAN12MWkAA8tIzcnJVyjPL8pJUfBUyMkvS1UoLkhMTgUAQpDxbxgAAAA="}`,
