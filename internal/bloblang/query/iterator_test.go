@@ -6,9 +6,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/gosolu/bloblang/internal/gabs"
+	"github.com/gosolu/bloblang/internal/testutil/require"
 )
 
 func TestIteratorMethods(t *testing.T) {

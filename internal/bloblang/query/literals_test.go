@@ -5,8 +5,7 @@ package query
 import (
 	"testing"
 
-	"github.com/stretchr/testify/require"
-
+	"github.com/gosolu/bloblang/internal/testutil/require"
 	"github.com/gosolu/bloblang/internal/value"
 )
 

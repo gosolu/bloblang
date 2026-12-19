@@ -7,10 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	"github.com/gosolu/bloblang/internal/filepath/ifs"
+	"github.com/gosolu/bloblang/internal/testutil/assert"
+	"github.com/gosolu/bloblang/internal/testutil/require"
 )
 
 func TestGlobPatterns(t *testing.T) {

@@ -5,7 +5,7 @@ package bloblang
 import (
 	"testing"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/gosolu/bloblang/internal/testutil/assert"
 )
 
 func TestArgumentsLength(t *testing.T) {

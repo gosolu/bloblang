@@ -7,13 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
+	_ "github.com/gosolu/bloblang"
 	"github.com/gosolu/bloblang/internal/bloblang"
 	"github.com/gosolu/bloblang/internal/message"
-
-	_ "github.com/gosolu/bloblang"
+	"github.com/gosolu/bloblang/internal/testutil/assert"
+	"github.com/gosolu/bloblang/internal/testutil/require"
 )
 
 func TestMappings(t *testing.T) {

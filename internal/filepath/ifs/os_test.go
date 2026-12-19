@@ -8,7 +8,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/stretchr/testify/require"
+	"github.com/gosolu/bloblang/internal/testutil/require"
 )
 
 type testFS struct {

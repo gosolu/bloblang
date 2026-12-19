@@ -6,7 +6,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/gosolu/bloblang/internal/testutil/assert"
 )
 
 func TestOrderingSettledNoCallbacks(t *testing.T) {

@@ -5,11 +5,10 @@ package field
 import (
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	"github.com/gosolu/bloblang/internal/bloblang/query"
 	"github.com/gosolu/bloblang/internal/message"
+	"github.com/gosolu/bloblang/internal/testutil/assert"
+	"github.com/gosolu/bloblang/internal/testutil/require"
 )
 
 func TestStaticExpressionOptimization(t *testing.T) {

@@ -8,12 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	"github.com/gosolu/bloblang"
 	"github.com/gosolu/bloblang/internal/bloblang/mapping"
 	"github.com/gosolu/bloblang/internal/message"
+	"github.com/gosolu/bloblang/internal/testutil/assert"
+	"github.com/gosolu/bloblang/internal/testutil/require"
 )
 
 func execMappingOnPart(m *bloblang.Executor, part *message.Part) (*message.Part, error) {

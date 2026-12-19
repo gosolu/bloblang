@@ -5,7 +5,7 @@ package message
 import (
 	"testing"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/gosolu/bloblang/internal/testutil/assert"
 )
 
 func TestNestedSortGroups(t *testing.T) {

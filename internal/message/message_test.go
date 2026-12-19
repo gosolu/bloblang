@@ -7,10 +7,9 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	"github.com/gosolu/bloblang/internal/gabs"
+	"github.com/gosolu/bloblang/internal/testutil/assert"
+	"github.com/gosolu/bloblang/internal/testutil/require"
 )
 
 func TestMessageSerialization(t *testing.T) {

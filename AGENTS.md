@@ -4,7 +4,7 @@ Standalone Go module and CLI (`cmd/blobl`) for Bloblang, extracted from Benthos 
 
 ## Rules
 
-- **No new dependencies** unless explicitly requested. Allowed: `klauspost/compress`, `xeipuuv/gojsonschema`, `stretchr/testify` (tests). Use stdlib or `internal/`.
+- **No new dependencies** unless explicitly requested. Allowed: `klauspost/compress`, `xeipuuv/gojsonschema`. Use stdlib or `internal/`.
 - **Preserve upstream Benthos `v4.86.0` behavior**, including edge cases. Only divergences listed in `README.md` are allowed.
 - **Update `README.md`** when CLI flags, public APIs, or upstream divergences change.
 
@@ -27,6 +27,7 @@ If dependencies change: `go mod tidy && git diff --exit-code go.mod go.sum`.
 - `cmd/blobl/`: CLI and `blobl server` playground.
 - `internal/bloblang/{parser,query,mapping,field}`: parser, runtime, executor, interpolation.
 - `internal/gabs`, `internal/timefmt`, `internal/period`, `internal/bloblang/query/id.go`: pure-Go replacements for upstream deps — edge-case sensitive.
+- `internal/testutil/{assert,require}`: lightweight stdlib test assertion helpers.
 
 ## Tests
 
