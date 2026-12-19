@@ -48,9 +48,36 @@ type Executor struct {
 	statements []Statement
 
 	maxMapStacks int
+	hasVars      bool
 }
 
+var emptyVars = map[string]any{}
+
 const defaultMaxMapStacks = 5000
+
+func statementsHaveVars(stmts []Statement) bool {
+	for _, stmt := range stmts {
+		switch s := stmt.(type) {
+		case *SingleStatement:
+			if _, ok := s.assignment.(*VarAssignment); ok {
+				return true
+			}
+		case *RootLevelIfStatement:
+			for _, p := range s.pairs {
+				if statementsHaveVars(p.statements) {
+					return true
+				}
+			}
+		default:
+			for _, t := range stmt.AssignmentTargets() {
+				if t.Type == TargetVariable {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 // NewExecutor initialises a new mapping executor from a map of query functions,
 // and a list of assignments to be executed on each mapping. The input parameter
@@ -63,7 +90,13 @@ func NewExecutor(annotation string, input []rune, maps map[string]query.Function
 		maps:         maps,
 		statements:   statements,
 		maxMapStacks: defaultMaxMapStacks,
+		hasVars:      statementsHaveVars(statements),
 	}
+}
+
+// HasVars reports whether this executor contains any variable assignments.
+func (e *Executor) HasVars() bool {
+	return e.hasVars
 }
 
 // SetMaxMapRecursion configures the maximum recursion allowed for maps, if the
@@ -155,23 +188,27 @@ func (e *Executor) mapPart(appendTo *message.Part, index int, reference Message)
 		}
 	}
 
-	vars := map[string]any{}
+	vars := emptyVars
+	if e.hasVars {
+		vars = map[string]any{}
+	}
+
+	fnCtx := query.FunctionContext{
+		Maps:     e.maps,
+		Vars:     vars,
+		Index:    index,
+		MsgBatch: reference,
+		NewMeta:  newPart,
+		NewValue: &newValue,
+	}.WithValueFunc(lazyValue)
+	asCtx := AssignmentContext{
+		Vars:  vars,
+		Meta:  newPart,
+		Value: &newValue,
+	}
 
 	for _, stmt := range e.statements {
-		err := stmt.Execute(query.FunctionContext{
-			Maps:     e.maps,
-			Vars:     vars,
-			Index:    index,
-			MsgBatch: reference,
-			NewMeta:  newPart,
-			NewValue: &newValue,
-		}.WithValueFunc(lazyValue),
-			AssignmentContext{
-				Vars:  vars,
-				Meta:  newPart,
-				Value: &newValue,
-			},
-		)
+		err := stmt.Execute(fnCtx, asCtx)
 		if err != nil {
 			var line int
 			if len(e.input) > 0 && len(stmt.Input()) > 0 {
@@ -244,12 +281,13 @@ func (e *Executor) Exec(ctx query.FunctionContext) (any, error) {
 	var newObj any = value.Nothing(nil)
 	ctx.NewValue = &newObj
 
+	asCtx := AssignmentContext{
+		Vars: ctx.Vars,
+		// Meta: meta, Prevented for now due to .from(int)
+		Value: &newObj,
+	}
 	for _, stmt := range e.statements {
-		if err := stmt.Execute(ctx, AssignmentContext{
-			Vars: ctx.Vars,
-			// Meta: meta, Prevented for now due to .from(int)
-			Value: &newObj,
-		}); err != nil {
+		if err := stmt.Execute(ctx, asCtx); err != nil {
 			return nil, formatExecErr(err, e.input, stmt.Input())
 		}
 	}

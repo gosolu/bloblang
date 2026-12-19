@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 )
 
 // Result represents the result of a parser given an input.
@@ -71,13 +70,88 @@ func ResultInto[T, L any](from Result[L]) Result[T] {
 
 //------------------------------------------------------------------------------
 
+// newStaticError creates a passive parser error using a pre-allocated expected
+// slice (capped so Error.Add never mutates the shared backing array).
+func newStaticError(input []rune, expected []string) *Error {
+	return &Error{
+		Input:    input,
+		Expected: expected,
+	}
+}
+
+func discardSpacesAndTabs(input []rune) []rune {
+	i := 0
+	for i < len(input) && (input[i] == ' ' || input[i] == '\t') {
+		i++
+	}
+	return input[i:]
+}
+
+func discardWhitespaceNewlineComments(input []rune) []rune {
+	i := 0
+	n := len(input)
+	for i < n {
+		switch input[i] {
+		case ' ', '\t', '\n':
+			i++
+		case '\r':
+			if i+1 < n && input[i+1] == '\n' {
+				i += 2
+			} else {
+				return input[i:]
+			}
+		case '#':
+			// Comment must be terminated by a line break (matching Comment combinator).
+			j := i + 1
+			for j < n && input[j] != '\n' {
+				j++
+			}
+			if j < n {
+				i = j + 1
+			} else {
+				return input[i:]
+			}
+		default:
+			return input[i:]
+		}
+	}
+	return input[i:]
+}
+
+func identRunesLen(input []rune) int {
+	i := 0
+	for i < len(input) {
+		r := input[i]
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			i++
+			continue
+		}
+		break
+	}
+	return i
+}
+
+func identParser(expected []string) Func[string] {
+	return func(input []rune) Result[string] {
+		n := identRunesLen(input)
+		if n == 0 {
+			return Fail[string](newStaticError(input, expected), input)
+		}
+		return Success(string(input[:n]), input[n:])
+	}
+}
+
+var expectedIdentDefault = []string{"range(a - z)", "range(A - Z)", "range(0 - 9)", "_"}[:4:4]
+
 // Char parses a single character and expects it to match one candidate.
 func Char(c rune) Func[string] {
+	s := string(c)
+	exp := []string{s}[:1:1]
 	return func(input []rune) Result[string] {
 		if len(input) == 0 || input[0] != c {
-			return Fail[string](NewError(input, string(c)), input)
+			return Fail[string](newStaticError(input, exp), input)
 		}
-		return Success(string(c), input[1:])
+		return Success(s, input[1:])
 	}
 }
 
@@ -100,12 +174,12 @@ var (
 
 // NotChar parses any number of characters until they match a single candidate.
 func NotChar(c rune) Func[string] {
-	exp := "not " + string(c)
+	exp := []string{"not " + string(c)}[:1:1]
 	return func(input []rune) Result[string] {
 		if len(input) == 0 || input[0] == c {
-			return Fail[string](NewError(input, exp), input)
+			return Fail[string](newStaticError(input, exp), input)
 		}
-		i := 0
+		i := 1
 		for ; i < len(input); i++ {
 			if input[i] == c {
 				return Success(string(input[:i]), input[i:])
@@ -117,23 +191,48 @@ func NotChar(c rune) Func[string] {
 
 // InSet parses any number of characters within a set of runes.
 func InSet(set ...rune) Func[string] {
-	setMap := make(map[rune]struct{}, len(set))
+	var ascii [128]bool
+	var setMap map[rune]struct{}
 	for _, r := range set {
-		setMap[r] = struct{}{}
-	}
-	exp := fmt.Sprintf("chars(%v)", string(set))
-	return func(input []rune) Result[string] {
-		if len(input) == 0 {
-			return Fail[string](NewError(input, exp), input)
+		if r >= 0 && r < 128 {
+			ascii[r] = true
+		} else {
+			if setMap == nil {
+				setMap = make(map[rune]struct{}, len(set))
+			}
+			setMap[r] = struct{}{}
 		}
+	}
+	exp := []string{fmt.Sprintf("chars(%v)", string(set))}[:1:1]
+	if setMap == nil {
+		return func(input []rune) Result[string] {
+			i := 0
+			for ; i < len(input); i++ {
+				r := input[i]
+				if r < 0 || r >= 128 || !ascii[r] {
+					break
+				}
+			}
+			if i == 0 {
+				return Fail[string](newStaticError(input, exp), input)
+			}
+			return Success(string(input[:i]), input[i:])
+		}
+	}
+	return func(input []rune) Result[string] {
 		i := 0
 		for ; i < len(input); i++ {
-			if _, exists := setMap[input[i]]; !exists {
-				if i == 0 {
-					return Fail[string](NewError(input, exp), input)
+			r := input[i]
+			if r >= 0 && r < 128 {
+				if !ascii[r] {
+					break
 				}
+			} else if _, exists := setMap[r]; !exists {
 				break
 			}
+		}
+		if i == 0 {
+			return Fail[string](newStaticError(input, exp), input)
 		}
 		return Success(string(input[:i]), input[i:])
 	}
@@ -142,23 +241,48 @@ func InSet(set ...rune) Func[string] {
 // NotInSet parses any number of characters until a rune within a given set is
 // encountered.
 func NotInSet(set ...rune) Func[string] {
-	setMap := make(map[rune]struct{}, len(set))
+	var ascii [128]bool
+	var setMap map[rune]struct{}
 	for _, r := range set {
-		setMap[r] = struct{}{}
-	}
-	exp := fmt.Sprintf("not chars(%v)", string(set))
-	return func(input []rune) Result[string] {
-		if len(input) == 0 {
-			return Fail[string](NewError(input, exp), input)
+		if r >= 0 && r < 128 {
+			ascii[r] = true
+		} else {
+			if setMap == nil {
+				setMap = make(map[rune]struct{}, len(set))
+			}
+			setMap[r] = struct{}{}
 		}
+	}
+	exp := []string{fmt.Sprintf("not chars(%v)", string(set))}[:1:1]
+	if setMap == nil {
+		return func(input []rune) Result[string] {
+			i := 0
+			for ; i < len(input); i++ {
+				r := input[i]
+				if r >= 0 && r < 128 && ascii[r] {
+					break
+				}
+			}
+			if i == 0 {
+				return Fail[string](newStaticError(input, exp), input)
+			}
+			return Success(string(input[:i]), input[i:])
+		}
+	}
+	return func(input []rune) Result[string] {
 		i := 0
 		for ; i < len(input); i++ {
-			if _, exists := setMap[input[i]]; exists {
-				if i == 0 {
-					return Fail[string](NewError(input, exp), input)
+			r := input[i]
+			if r >= 0 && r < 128 {
+				if ascii[r] {
+					break
 				}
+			} else if _, exists := setMap[r]; exists {
 				break
 			}
+		}
+		if i == 0 {
+			return Fail[string](newStaticError(input, exp), input)
 		}
 		return Success(string(input[:i]), input[i:])
 	}
@@ -166,37 +290,46 @@ func NotInSet(set ...rune) Func[string] {
 
 // InRange parses any number of characters between two runes inclusive.
 func InRange(lower, upper rune) Func[string] {
-	exp := fmt.Sprintf("range(%c - %c)", lower, upper)
+	exp := []string{fmt.Sprintf("range(%c - %c)", lower, upper)}[:1:1]
 	return func(input []rune) Result[string] {
-		if len(input) == 0 {
-			return Fail[string](NewError(input, exp), input)
-		}
 		i := 0
 		for ; i < len(input); i++ {
 			if input[i] < lower || input[i] > upper {
-				if i == 0 {
-					return Fail[string](NewError(input, exp), input)
-				}
 				break
 			}
+		}
+		if i == 0 {
+			return Fail[string](newStaticError(input, exp), input)
 		}
 		return Success(string(input[:i]), input[i:])
 	}
 }
 
+var expectedWhitespace = []string{"whitespace"}[:1:1]
+
 // SpacesAndTabs parses any number of space or tab characters.
-var SpacesAndTabs = Expect(InSet(' ', '\t'), "whitespace")
+var SpacesAndTabs Func[string] = func(input []rune) Result[string] {
+	i := 0
+	for i < len(input) && (input[i] == ' ' || input[i] == '\t') {
+		i++
+	}
+	if i == 0 {
+		return Fail[string](newStaticError(input, expectedWhitespace), input)
+	}
+	return Success(string(input[:i]), input[i:])
+}
 
 // Term parses a single instance of a string.
 func Term(term string) Func[string] {
 	termRunes := []rune(term)
+	exp := []string{term}[:1:1]
 	return func(input []rune) Result[string] {
 		if len(input) < len(termRunes) {
-			return Fail[string](NewError(input, term), input)
+			return Fail[string](newStaticError(input, exp), input)
 		}
 		for i, c := range termRunes {
 			if input[i] != c {
-				return Fail[string](NewError(input, term), input)
+				return Fail[string](newStaticError(input, exp), input)
 			}
 		}
 		return Success(term, input[len(termRunes):])
@@ -228,84 +361,85 @@ func UntilTerm(term string) Func[string] {
 	}
 }
 
+var (
+	expectedNumber  = []string{"number"}[:1:1]
+	expectedBoolean = []string{"boolean"}[:1:1]
+	expectedNull    = []string{"null"}[:1:1]
+)
+
 // Number parses any number of numerical characters into either an int64 or, if
 // the number contains float characters, a float64.
-var Number = func() Func[any] {
-	digitSet := InSet([]rune("0123456789")...)
-	dot := charDot
-	expectNumber := Expect(digitSet, "number")
-
-	return func(input []rune) Result[any] {
-		var negative bool
-		res := charMinus(input)
-		if res.Err == nil {
-			negative = true
-		}
-		res = expectNumber(res.Remaining)
-		if res.Err != nil {
-			return ResultInto[any](res)
-		}
-		resStr := res.Payload
-		if resTest := dot(res.Remaining); resTest.Err == nil {
-			if resTest = digitSet(resTest.Remaining); resTest.Err == nil {
-				resStr = resStr + "." + resTest.Payload
-				res = resTest
-			}
-		}
-
-		outRes := ResultInto[any](res)
-		if strings.Contains(resStr, ".") {
-			f, err := strconv.ParseFloat(resStr, 64)
-			if err != nil {
-				err = fmt.Errorf("failed to parse '%v' as float: %v", resStr, err)
-				return Fail[any](NewFatalError(input, err), input)
-			}
-			if negative {
-				f = -f
-			}
-			outRes.Payload = f
-		} else {
-			i, err := strconv.ParseInt(resStr, 10, 64)
-			if err != nil {
-				err = fmt.Errorf("failed to parse '%v' as integer: %v", resStr, err)
-				return Fail[any](NewFatalError(input, err), input)
-			}
-			if negative {
-				i = -i
-			}
-			outRes.Payload = i
-		}
-		return outRes
+var Number Func[any] = func(input []rune) Result[any] {
+	i := 0
+	negative := false
+	if len(input) > 0 && input[0] == '-' {
+		negative = true
+		i = 1
 	}
-}()
+	intStart := i
+	for i < len(input) && input[i] >= '0' && input[i] <= '9' {
+		i++
+	}
+	if i == intStart {
+		rem := input[intStart:]
+		return Fail[any](newStaticError(rem, expectedNumber), rem)
+	}
+	isFloat := false
+	if i+1 < len(input) && input[i] == '.' && input[i+1] >= '0' && input[i+1] <= '9' {
+		isFloat = true
+		i += 2
+		for i < len(input) && input[i] >= '0' && input[i] <= '9' {
+			i++
+		}
+	}
+
+	resStr := string(input[intStart:i])
+	if isFloat {
+		f, err := strconv.ParseFloat(resStr, 64)
+		if err != nil {
+			err = fmt.Errorf("failed to parse '%v' as float: %v", resStr, err)
+			return Fail[any](NewFatalError(input, err), input)
+		}
+		if negative {
+			f = -f
+		}
+		return Success[any](f, input[i:])
+	}
+	v, err := strconv.ParseInt(resStr, 10, 64)
+	if err != nil {
+		err = fmt.Errorf("failed to parse '%v' as integer: %v", resStr, err)
+		return Fail[any](NewFatalError(input, err), input)
+	}
+	if negative {
+		v = -v
+	}
+	return Success[any](v, input[i:])
+}
 
 // Boolean parses either 'true' or 'false' into a boolean value.
-var Boolean = func() Func[bool] {
-	parser := Expect(OneOf(Term("true"), Term("false")), "boolean")
-	return func(input []rune) Result[bool] {
-		res := parser(input)
-		if res.Err == nil {
-			return Success(res.Payload == "true", res.Remaining)
-		}
-		return ResultInto[bool](res)
+var Boolean Func[bool] = func(input []rune) Result[bool] {
+	if len(input) >= 4 && input[0] == 't' && input[1] == 'r' && input[2] == 'u' && input[3] == 'e' {
+		return Success(true, input[4:])
 	}
-}()
+	if len(input) >= 5 && input[0] == 'f' && input[1] == 'a' && input[2] == 'l' && input[3] == 's' && input[4] == 'e' {
+		return Success(false, input[5:])
+	}
+	return Fail[bool](newStaticError(input, expectedBoolean), input)
+}
 
 // Null parses a null literal value.
-var Null = func() Func[any] {
-	nullMatch := Term("null")
-	return func(input []rune) Result[any] {
-		res := ResultInto[any](nullMatch(input))
-		if res.Err == nil {
-			res.Payload = nil
-		}
-		return res
+var Null Func[any] = func(input []rune) Result[any] {
+	if len(input) >= 4 && input[0] == 'n' && input[1] == 'u' && input[2] == 'l' && input[3] == 'l' {
+		return Success[any](nil, input[4:])
 	}
-}()
+	return Fail[any](newStaticError(input, expectedNull), input)
+}
 
 // DiscardedWhitespaceNewlineComments skips over any spaces, tabs and comments
 // followed by a mandatory line break.
-var DiscardedWhitespaceNewlineComments = DiscardAll(OneOf(SpacesAndTabs, NewlineAllowComment))
+var DiscardedWhitespaceNewlineComments Func[string] = func(input []rune) Result[string] {
+	return Success("", discardWhitespaceNewlineComments(input))
+}
 
 // Array parses an array literal.
 func Array() Func[[]any] {
@@ -361,20 +495,71 @@ func Object() Func[map[string]any] {
 	}
 }
 
+var literalValueFunc = func() Func[any] {
+	var litFn Func[any]
+	lazyLit := func(r []rune) Result[any] {
+		return litFn(r)
+	}
+
+	arrPattern := DelimitedPattern(
+		Expect(Sequence(charSquareOpen, DiscardedWhitespaceNewlineComments), "array"),
+		lazyLit,
+		Sequence(
+			Discard(SpacesAndTabs),
+			charComma,
+			DiscardedWhitespaceNewlineComments,
+		),
+		Sequence(DiscardedWhitespaceNewlineComments, charSquareClose),
+	)
+
+	objPattern := DelimitedPattern(
+		Expect(Sequence(
+			charSquigOpen, DiscardedWhitespaceNewlineComments,
+		), "object"),
+		Sequence(
+			FuncAsAny(QuotedString),
+			FuncAsAny(Discard(SpacesAndTabs)),
+			FuncAsAny(charColon),
+			FuncAsAny(DiscardedWhitespaceNewlineComments),
+			lazyLit,
+		),
+		Sequence(
+			Discard(SpacesAndTabs),
+			charComma,
+			DiscardedWhitespaceNewlineComments,
+		),
+		Sequence(DiscardedWhitespaceNewlineComments, charSquigClose),
+	)
+	objFn := func(input []rune) Result[map[string]any] {
+		res := objPattern(input)
+		if res.Err != nil {
+			return Fail[map[string]any](res.Err, input)
+		}
+
+		values := make(map[string]any, len(res.Payload))
+		for _, kv := range res.Payload {
+			values[kv[0].(string)] = kv[4]
+		}
+
+		return Success(values, res.Remaining)
+	}
+
+	litFn = OneOf(
+		FuncAsAny(Boolean),
+		FuncAsAny(Number),
+		FuncAsAny(TripleQuoteString),
+		FuncAsAny(QuotedString),
+		FuncAsAny(Null),
+		FuncAsAny(arrPattern),
+		FuncAsAny(objFn),
+	)
+	return litFn
+}()
+
 // LiteralValue parses a literal bool, number, quoted string, null value, array
 // of literal values, or object.
 func LiteralValue() Func[any] {
-	return func(r []rune) Result[any] {
-		return OneOf(
-			FuncAsAny(Boolean),
-			FuncAsAny(Number),
-			FuncAsAny(TripleQuoteString),
-			FuncAsAny(QuotedString),
-			FuncAsAny(Null),
-			FuncAsAny(Array()),
-			FuncAsAny(Object()),
-		)(r)
-	}
+	return literalValueFunc
 }
 
 // JoinStringPayloads wraps a parser that returns a []interface{} of exclusively
@@ -400,25 +585,46 @@ func JoinStringPayloads(p Func[[]string]) Func[string] {
 	}
 }
 
-// Comment parses a # comment (always followed by a line break).
-var Comment = JoinStringPayloads(
-	Sequence(
-		charHash,
-		JoinStringPayloads(
-			Optional(UntilFail(NotChar('\n'))),
-		),
-		Newline,
-	),
+var (
+	expectedSnakeCase    = []string{"snake-case"}[:1:1]
+	expectedQuotedString = []string{"quoted string"}[:1:1]
+	expectedEmptyLine    = []string{"Empty line"}[:1:1]
+	expectedEndOfInput   = []string{"End of input"}[:1:1]
+	expectedLineBreak    = []string{"line break"}[:1:1]
+	expectedHash         = []string{"#"}[:1:1]
 )
+
+// Comment parses a # comment (always followed by a line break).
+var Comment Func[string] = func(input []rune) Result[string] {
+	if len(input) == 0 || input[0] != '#' {
+		return Fail[string](newStaticError(input, expectedHash), input)
+	}
+	for i := 1; i < len(input); i++ {
+		if input[i] == '\n' {
+			return Success(string(input[:i+1]), input[i+1:])
+		}
+	}
+	return Fail[string](newStaticError(input[len(input):], expectedLineBreak), input)
+}
 
 // SnakeCase parses any number of characters of a camel case string. This parser
 // is very strict and does not support double underscores, prefix or suffix
 // underscores.
-var SnakeCase = Expect(JoinStringPayloads(UntilFail(OneOf(
-	InRange('a', 'z'),
-	InRange('0', '9'),
-	charUnderscore,
-))), "snake-case")
+var SnakeCase Func[string] = func(input []rune) Result[string] {
+	i := 0
+	for i < len(input) {
+		r := input[i]
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			i++
+			continue
+		}
+		break
+	}
+	if i == 0 {
+		return Fail[string](newStaticError(input, expectedSnakeCase), input)
+	}
+	return Success(string(input[:i]), input[i:])
+}
 
 // TripleQuoteString parses a single instance of a triple-quoted multiple line
 // string. The result is the inner contents.
@@ -427,7 +633,7 @@ func TripleQuoteString(input []rune) Result[string] {
 		input[0] != '"' ||
 		input[1] != '"' ||
 		input[2] != '"' {
-		return Fail[string](NewError(input, "quoted string"), input)
+		return Fail[string](newStaticError(input, expectedQuotedString), input)
 	}
 	for i := 3; i < len(input)-2; i++ {
 		if input[i] == '"' &&
@@ -443,11 +649,16 @@ func TripleQuoteString(input []rune) Result[string] {
 // inner contents unescaped.
 func QuotedString(input []rune) Result[string] {
 	if len(input) == 0 || input[0] != '"' {
-		return Fail[string](NewError(input, "quoted string"), input)
+		return Fail[string](newStaticError(input, expectedQuotedString), input)
 	}
 	escaped := false
+	hasEscapeOrControl := false
 	for i := 1; i < len(input); i++ {
-		if input[i] == '"' && !escaped {
+		r := input[i]
+		if r == '"' && !escaped {
+			if !hasEscapeOrControl {
+				return Success(string(input[1:i]), input[i+1:])
+			}
 			unquoted, err := strconv.Unquote(string(input[:i+1]))
 			if err != nil {
 				err = fmt.Errorf("failed to unescape quoted string contents: %v", err)
@@ -455,10 +666,11 @@ func QuotedString(input []rune) Result[string] {
 			}
 			return Success(unquoted, input[i+1:])
 		}
-		if input[i] == '\n' {
-			Fail[string](NewFatalError(input[i:], errors.New("required"), "end quote"), input)
+		if r < 0x20 {
+			hasEscapeOrControl = true
 		}
-		if input[i] == '\\' {
+		if r == '\\' {
+			hasEscapeOrControl = true
 			escaped = !escaped
 		} else if escaped {
 			escaped = false
@@ -473,7 +685,7 @@ func EmptyLine(r []rune) Result[any] {
 	if len(r) > 0 && (r[0] == '\n' || (r[0] == '\r' && len(r) > 1 && r[1] == '\n')) {
 		return Success[any](nil, r)
 	}
-	return Fail[any](NewError(r, "Empty line"), r)
+	return Fail[any](newStaticError(r, expectedEmptyLine), r)
 }
 
 // EndOfInput ensures that the input is now empty.
@@ -481,23 +693,49 @@ func EndOfInput(r []rune) Result[any] {
 	if len(r) == 0 {
 		return Success[any](nil, r)
 	}
-	return Fail[any](NewError(r, "End of input"), r)
+	return Fail[any](newStaticError(r, expectedEndOfInput), r)
 }
 
 // Newline parses a line break.
-var Newline = Expect(
-	JoinStringPayloads(
-		Sequence(
-			Optional(Char('\r')),
-			Char('\n'),
-		),
-	),
-	"line break",
-)
+var Newline Func[string] = func(input []rune) Result[string] {
+	if len(input) > 0 {
+		if input[0] == '\n' {
+			return Success("\n", input[1:])
+		}
+		if input[0] == '\r' {
+			if len(input) > 1 && input[1] == '\n' {
+				return Success("\r\n", input[2:])
+			}
+			return Fail[string](newStaticError(input[1:], expectedLineBreak), input)
+		}
+	}
+	return Fail[string](newStaticError(input, expectedLineBreak), input)
+}
 
 // NewlineAllowComment parses an optional comment followed by a mandatory line
 // break.
-var NewlineAllowComment = Expect(OneOf(Comment, Newline), "line break")
+var NewlineAllowComment Func[string] = func(input []rune) Result[string] {
+	if len(input) > 0 {
+		if input[0] == '\n' {
+			return Success("\n", input[1:])
+		}
+		if input[0] == '\r' {
+			if len(input) > 1 && input[1] == '\n' {
+				return Success("\r\n", input[2:])
+			}
+			return Fail[string](newStaticError(input[1:], expectedLineBreak), input)
+		}
+		if input[0] == '#' {
+			for i := 1; i < len(input); i++ {
+				if input[i] == '\n' {
+					return Success(string(input[:i+1]), input[i+1:])
+				}
+			}
+			return Fail[string](newStaticError(input[len(input):], expectedLineBreak), input)
+		}
+	}
+	return Fail[string](newStaticError(input, expectedLineBreak), input)
+}
 
 // UntilFail applies a parser until it fails, and returns a slice containing all
 // results. If the parser does not succeed at least once an error is returned.
@@ -632,16 +870,20 @@ func TakeOnly[T any](index int, p Func[[]T]) Func[T] {
 // results or an error if any parser fails.
 func Sequence[T any](parsers ...Func[T]) Func[[]T] {
 	return func(input []rune) Result[[]T] {
-		results := make([]T, 0, len(parsers))
-
-		res := Result[T]{
-			Remaining: input,
+		if len(parsers) == 0 {
+			return Success([]T{}, input)
 		}
-		for _, p := range parsers {
-			if res = p(res.Remaining); res.Err != nil {
+		res := parsers[0](input)
+		if res.Err != nil {
+			return Fail[[]T](res.Err, input)
+		}
+		results := make([]T, len(parsers))
+		results[0] = res.Payload
+		for i := 1; i < len(parsers); i++ {
+			if res = parsers[i](res.Remaining); res.Err != nil {
 				return Fail[[]T](res.Err, input)
 			}
-			results = append(results, res.Payload)
+			results[i] = res.Payload
 		}
 		return Success(results, res.Remaining)
 	}
@@ -719,6 +961,7 @@ func MustBe[T any](parser Func[T]) Func[T] {
 // Expect applies a parser and if an error is returned the list of expected candidates is replaced with the given
 // strings. This is useful for providing better context to users.
 func Expect[T any](parser Func[T], expected ...string) Func[T] {
+	expected = expected[:len(expected):len(expected)]
 	return func(input []rune) Result[T] {
 		res := parser(input)
 		if res.Err != nil && !res.Err.IsFatal() {

@@ -6,24 +6,33 @@ import (
 	"github.com/gosolu/bloblang/internal/bloblang/query"
 )
 
-func dynamicArrayParser(pCtx Context) Func[any] {
+var (
+	expectedArray  = []string{"array"}[:1:1]
+	expectedObject = []string{"object"}[:1:1]
+)
+
+func dynamicArrayParserWithQuery(qParser Func[query.Function]) Func[any] {
+	pattern := DelimitedPattern(
+		Expect(Sequence(
+			charSquareOpen,
+			DiscardedWhitespaceNewlineComments,
+		), "array"),
+		Expect(qParser, "object"),
+		Sequence(
+			Discard(SpacesAndTabs),
+			charComma,
+			DiscardedWhitespaceNewlineComments,
+		),
+		Sequence(
+			DiscardedWhitespaceNewlineComments,
+			charSquareClose,
+		),
+	)
 	return func(input []rune) Result[any] {
-		res := DelimitedPattern(
-			Expect(Sequence(
-				charSquareOpen,
-				DiscardedWhitespaceNewlineComments,
-			), "array"),
-			Expect(queryParser(pCtx), "object"),
-			Sequence(
-				Discard(SpacesAndTabs),
-				charComma,
-				DiscardedWhitespaceNewlineComments,
-			),
-			Sequence(
-				DiscardedWhitespaceNewlineComments,
-				charSquareClose,
-			),
-		)(input)
+		if len(input) == 0 || input[0] != '[' {
+			return Fail[any](newStaticError(input, expectedArray), input)
+		}
+		res := pattern(input)
 		if res.Err != nil {
 			return Fail[any](res.Err, input)
 		}
@@ -31,38 +40,42 @@ func dynamicArrayParser(pCtx Context) Func[any] {
 	}
 }
 
-func dynamicObjectParser(pCtx Context) Func[any] {
+func dynamicObjectParserWithQuery(qParser Func[query.Function]) Func[any] {
+	pattern := DelimitedPattern(
+		Expect(Sequence(
+			charSquigOpen,
+			DiscardedWhitespaceNewlineComments,
+		), "object"),
+		Sequence(
+			OneOf(
+				FuncAsAny(QuotedString),
+				FuncAsAny(Expect(qParser, "object")),
+			),
+			FuncAsAny(Discard(SpacesAndTabs)),
+			FuncAsAny(charColon),
+			FuncAsAny(DiscardedWhitespaceNewlineComments),
+			FuncAsAny(Expect(qParser, "object")),
+		),
+		Sequence(
+			Discard(SpacesAndTabs),
+			charComma,
+			DiscardedWhitespaceNewlineComments,
+		),
+		Sequence(
+			DiscardedWhitespaceNewlineComments,
+			charSquigClose,
+		),
+	)
 	return func(input []rune) Result[any] {
-		res := DelimitedPattern(
-			Expect(Sequence(
-				charSquigOpen,
-				DiscardedWhitespaceNewlineComments,
-			), "object"),
-			Sequence(
-				OneOf(
-					FuncAsAny(QuotedString),
-					FuncAsAny(Expect(queryParser(pCtx), "object")),
-				),
-				FuncAsAny(Discard(SpacesAndTabs)),
-				FuncAsAny(charColon),
-				FuncAsAny(DiscardedWhitespaceNewlineComments),
-				FuncAsAny(Expect(queryParser(pCtx), "object")),
-			),
-			Sequence(
-				Discard(SpacesAndTabs),
-				charComma,
-				DiscardedWhitespaceNewlineComments,
-			),
-			Sequence(
-				DiscardedWhitespaceNewlineComments,
-				charSquigClose,
-			),
-		)(input)
+		if len(input) == 0 || input[0] != '{' {
+			return Fail[any](newStaticError(input, expectedObject), input)
+		}
+		res := pattern(input)
 		if res.Err != nil {
 			return Fail[any](res.Err, input)
 		}
 
-		values := [][2]any{}
+		values := make([][2]any, 0, len(res.Payload))
 
 		for _, sequenceValue := range res.Payload {
 			values = append(values, [2]any{sequenceValue[0], sequenceValue[4]})
@@ -78,14 +91,18 @@ func dynamicObjectParser(pCtx Context) Func[any] {
 }
 
 func literalValueParser(pCtx Context) Func[query.Function] {
+	return literalValueParserWithQuery(queryParser(pCtx))
+}
+
+func literalValueParserWithQuery(qParser Func[query.Function]) Func[query.Function] {
 	p := OneOf(
 		FuncAsAny(Boolean),
 		FuncAsAny(Number),
 		FuncAsAny(TripleQuoteString),
 		FuncAsAny(QuotedString),
 		FuncAsAny(Null),
-		FuncAsAny(dynamicArrayParser(pCtx)),
-		FuncAsAny(dynamicObjectParser(pCtx)),
+		FuncAsAny(dynamicArrayParserWithQuery(qParser)),
+		FuncAsAny(dynamicObjectParserWithQuery(qParser)),
 	)
 
 	return func(input []rune) Result[query.Function] {

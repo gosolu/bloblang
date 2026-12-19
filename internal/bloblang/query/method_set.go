@@ -9,8 +9,9 @@ import (
 )
 
 type methodDetails struct {
-	ctor MethodCtor
-	spec MethodSpec
+	ctor        MethodCtor
+	dynamicCtor MethodCtor
+	spec        MethodSpec
 }
 
 // MethodSet contains an explicit set of methods to be available in a Bloblang
@@ -72,6 +73,9 @@ func (m *MethodSet) Init(name string, target Function, args *ParsedParams) (Func
 	if m.disableCtors {
 		return disabledMethod(name), nil
 	}
+	if details.dynamicCtor != nil {
+		return details.dynamicCtor(target, args)
+	}
 	return wrapMethodCtorWithDynamicArgs(name, target, args, details.ctor)
 }
 
@@ -129,6 +133,16 @@ func registerMethod(spec MethodSpec, ctor MethodCtor) struct{} {
 	}); err != nil {
 		panic(err)
 	}
+	return struct{}{}
+}
+
+func registerDynamicMethod(spec MethodSpec, ctor MethodCtor) struct{} {
+	if err := AllMethods.Add(spec, ctor); err != nil {
+		panic(err)
+	}
+	d := AllMethods.methods[spec.Name]
+	d.dynamicCtor = ctor
+	AllMethods.methods[spec.Name] = d
 	return struct{}{}
 }
 

@@ -10,19 +10,33 @@ import (
 	"github.com/gosolu/bloblang/internal/bloblang/query"
 )
 
-func functionArgsParser(pCtx Context) Func[[]any] {
+var (
+	expectedFunctionArgs = []string{"function arguments"}[:1:1]
+	expectedMethod       = []string{"method"}[:1:1]
+	expectedMethodOrFld  = []string{"method", "field path"}[:2:2]
+	expectedFieldPath    = []string{"field path"}[:1:1]
+	expectedVarPath      = []string{"variable path"}[:1:1]
+	expectedMetaPath     = []string{"metadata path"}[:1:1]
+	expectedColon        = []string{":"}[:1:1]
+)
+
+func functionArgsParserWithQuery(qParser Func[query.Function]) Func[[]any] {
+	pattern := DelimitedPattern(
+		Expect(Sequence(charBracketOpen, DiscardedWhitespaceNewlineComments), "function arguments"),
+		MustBe(Expect(
+			OneOf(
+				FuncAsAny(namedArgParserWithQuery(qParser)),
+				FuncAsAny(qParser),
+			), "function argument"),
+		),
+		MustBe(Expect(Sequence(Discard(SpacesAndTabs), charComma, DiscardedWhitespaceNewlineComments), "comma")),
+		MustBe(Expect(Sequence(DiscardedWhitespaceNewlineComments, charBracketClose), "closing bracket")),
+	)
 	return func(input []rune) Result[[]any] {
-		return DelimitedPattern(
-			Expect(Sequence(charBracketOpen, DiscardedWhitespaceNewlineComments), "function arguments"),
-			MustBe(Expect(
-				OneOf(
-					FuncAsAny(namedArgParser(pCtx)),
-					FuncAsAny(queryParser(pCtx)),
-				), "function argument"),
-			),
-			MustBe(Expect(Sequence(Discard(SpacesAndTabs), charComma, DiscardedWhitespaceNewlineComments), "comma")),
-			MustBe(Expect(Sequence(DiscardedWhitespaceNewlineComments, charBracketClose), "closing bracket")),
-		)(input)
+		if len(input) == 0 || input[0] != '(' {
+			return Fail[[]any](newStaticError(input, expectedFunctionArgs), input)
+		}
+		return pattern(input)
 	}
 }
 
@@ -31,107 +45,159 @@ type namedArg struct {
 	value any
 }
 
-func namedArgParser(pCtx Context) Func[namedArg] {
-	pattern := Sequence(
-		FuncAsAny(SnakeCase),
-		FuncAsAny(charColon),
-		FuncAsAny(Discard(SpacesAndTabs)),
-		FuncAsAny(MustBe(Expect(queryParser(pCtx), "argument value"))),
-	)
-
+func namedArgParserWithQuery(qParser Func[query.Function]) Func[namedArg] {
+	valParser := MustBe(Expect(qParser, "argument value"))
 	return func(input []rune) Result[namedArg] {
-		res := pattern(input)
-		if res.Err != nil {
-			return Fail[namedArg](res.Err, input)
+		// Fast check for `snake_case:` before constructing anything.
+		i := 0
+		for i < len(input) {
+			r := input[i]
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+				i++
+				continue
+			}
+			break
 		}
-
-		resSlice := res.Payload
-		return Success(namedArg{name: resSlice[0].(string), value: resSlice[3]}, res.Remaining)
+		if i == 0 {
+			return Fail[namedArg](newStaticError(input, expectedSnakeCase), input)
+		}
+		rem := input[i:]
+		if len(rem) == 0 || rem[0] != ':' {
+			return Fail[namedArg](newStaticError(rem, expectedColon), input)
+		}
+		rem = discardSpacesAndTabs(rem[1:])
+		vRes := valParser(rem)
+		if vRes.Err != nil {
+			return Fail[namedArg](vRes.Err, input)
+		}
+		return Success(namedArg{name: string(input[:i]), value: vRes.Payload}, vRes.Remaining)
 	}
 }
 
-func parseMapExpression(fn query.Function, pCtx Context) Func[query.Function] {
-	// foo.(bar | baz)
-	//     ^---------^
-	pattern := TakeOnly(2, Sequence(
-		strToQuery(Expect(charBracketOpen, "method")),
-		strToQuery(DiscardedWhitespaceNewlineComments),
-		queryParser(pCtx),
-		strToQuery(DiscardedWhitespaceNewlineComments),
-		strToQuery(charBracketClose),
-	))
+func parseWithTailsWithQuery(fnParser Func[query.Function], pCtx Context, qParser Func[query.Function]) Func[query.Function] {
+	var (
+		mapExprPattern Func[query.Function]
+		argsParser     Func[[]any]
+	)
 
 	return func(input []rune) Result[query.Function] {
-		res := pattern(input)
+		isNot := false
+		rem := input
+		if len(rem) > 0 && rem[0] == '!' {
+			isNot = true
+			rem = discardSpacesAndTabs(rem[1:])
+		}
+
+		res := fnParser(rem)
 		if res.Err != nil {
-			return res
-		}
-
-		method, err := query.NewMapMethod(fn, res.Payload)
-		if err != nil {
-			res.Err = NewFatalError(input, err)
-			res.Remaining = input
-		} else {
-			res.Payload = method
-		}
-		return res
-	}
-}
-
-func parseFunctionTail(fn query.Function, pCtx Context) Func[query.Function] {
-	return OneOf(
-		// foo.(bar | baz)
-		//     ^---------^
-		parseMapExpression(fn, pCtx),
-		// foo.bar()
-		//     ^---^
-		methodParser(fn, pCtx),
-		// foo.bar
-		//     ^-^
-		fieldReferenceParser(fn),
-	)
-}
-
-func parseWithTails(fnParser Func[query.Function], pCtx Context) Func[query.Function] {
-	delimPattern := Sequence(charDot, DiscardedWhitespaceNewlineComments)
-
-	mightNot := Sequence(
-		FuncAsAny(Optional(TakeOnly(0, Sequence(
-			Char('!'),
-			Discard(SpacesAndTabs),
-		)))),
-		FuncAsAny(fnParser),
-	)
-
-	return func(input []rune) Result[query.Function] {
-		var seq []any
-		var remaining []rune
-
-		if res := mightNot(input); res.Err != nil {
 			return Fail[query.Function](res.Err, input)
-		} else {
-			seq = res.Payload
-			remaining = res.Remaining
 		}
 
-		isNot := seq[0].(string) == "!"
-		fn := seq[1].(query.Function)
+		fn := res.Payload
+		remaining := res.Remaining
 		for {
-			if res := delimPattern(remaining); res.Err != nil {
+			if len(remaining) == 0 || remaining[0] != '.' {
 				if isNot {
 					fn = query.Not(fn)
 				}
-				return Success(fn, res.Remaining)
-			} else {
-				remaining = res.Remaining
+				return Success(fn, remaining)
+			}
+			remaining = discardWhitespaceNewlineComments(remaining[1:])
+
+			// 1. foo.(bar | baz)
+			if len(remaining) > 0 && remaining[0] == '(' {
+				if mapExprPattern == nil {
+					mapExprPattern = TakeOnly(2, Sequence(
+						strToQuery(Expect(charBracketOpen, "method")),
+						strToQuery(DiscardedWhitespaceNewlineComments),
+						qParser,
+						strToQuery(DiscardedWhitespaceNewlineComments),
+						strToQuery(charBracketClose),
+					))
+				}
+				mRes := mapExprPattern(remaining)
+				if mRes.Err != nil {
+					if !mRes.Err.IsFatal() {
+						mRes.Err.Err = errors.New("required")
+					}
+					return Fail[query.Function](mRes.Err, input)
+				}
+				method, err := query.NewMapMethod(fn, mRes.Payload)
+				if err != nil {
+					return Fail[query.Function](NewFatalError(remaining, err), input)
+				}
+				fn = method
+				remaining = mRes.Remaining
+				continue
 			}
 
-			if res := MustBe(parseFunctionTail(fn, pCtx))(remaining); res.Err != nil {
-				return Fail[query.Function](res.Err, input)
-			} else {
-				fn = res.Payload
-				remaining = res.Remaining
+			// 2. foo.bar(...)
+			sn := 0
+			for sn < len(remaining) {
+				r := remaining[sn]
+				if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+					sn++
+					continue
+				}
+				break
 			}
+			if sn > 0 && sn < len(remaining) && remaining[sn] == '(' {
+				if argsParser == nil {
+					argsParser = functionArgsParserWithQuery(qParser)
+				}
+				aRes := argsParser(remaining[sn:])
+				if aRes.Err != nil {
+					if !aRes.Err.IsFatal() {
+						aRes.Err.Err = errors.New("required")
+					}
+					return Fail[query.Function](aRes.Err, input)
+				}
+				targetMethod := string(remaining[:sn])
+				params, err := pCtx.Methods.Params(targetMethod)
+				if err != nil {
+					return Fail[query.Function](NewFatalError(aRes.Remaining, err), input)
+				}
+				parsedParams, err := extractArgsParserResult(params, aRes.Payload)
+				if err != nil {
+					return Fail[query.Function](NewFatalError(aRes.Remaining, err), input)
+				}
+				method, err := pCtx.InitMethod(targetMethod, fn, parsedParams)
+				if err != nil {
+					return Fail[query.Function](NewFatalError(aRes.Remaining, err), input)
+				}
+				fn = method
+				remaining = aRes.Remaining
+				continue
+			}
+
+			// 3. foo.bar or foo."bar"
+			if idLen := identRunesLen(remaining); idLen > 0 {
+				nextFn, err := query.NewGetMethod(fn, string(remaining[:idLen]))
+				if err != nil {
+					return Fail[query.Function](NewFatalError(remaining, err), input)
+				}
+				fn = nextFn
+				remaining = remaining[idLen:]
+				continue
+			}
+			if len(remaining) > 0 && remaining[0] == '"' {
+				qRes := quotedPathSegmentParser(remaining)
+				if qRes.Err != nil {
+					if !qRes.Err.IsFatal() {
+						qRes.Err.Err = errors.New("required")
+					}
+					return Fail[query.Function](qRes.Err, input)
+				}
+				nextFn, err := query.NewGetMethod(fn, qRes.Payload)
+				if err != nil {
+					return Fail[query.Function](NewFatalError(remaining, err), input)
+				}
+				fn = nextFn
+				remaining = qRes.Remaining
+				continue
+			}
+
+			return Fail[query.Function](NewFatalError(remaining, errors.New("required"), expectedMethodOrFld...), input)
 		}
 	}
 }
@@ -143,24 +209,18 @@ func quotedPathSegmentParser(input []rune) Result[string] {
 	}
 
 	// Convert into a JSON pointer style path string.
-	rawSegment := strings.ReplaceAll(res.Payload, "~", "~0")
-	rawSegment = strings.ReplaceAll(rawSegment, ".", "~1")
+	rawSegment := res.Payload
+	if strings.ContainsAny(rawSegment, "~.") {
+		rawSegment = strings.ReplaceAll(rawSegment, "~", "~0")
+		rawSegment = strings.ReplaceAll(rawSegment, ".", "~1")
+	}
 
 	return Success(rawSegment, res.Remaining)
 }
 
 var fieldReferencePattern = Expect(
 	OneOf(
-		JoinStringPayloads(
-			UntilFail(
-				OneOf(
-					InRange('a', 'z'),
-					InRange('A', 'Z'),
-					InRange('0', '9'),
-					charUnderscore,
-				),
-			),
-		),
+		identParser(expectedFieldPath),
 		quotedPathSegmentParser,
 	),
 	"field path",
@@ -182,83 +242,50 @@ func fieldReferenceParser(ctxFn query.Function) Func[query.Function] {
 	}
 }
 
-var variableReferencePattern = Expect(
-	Sequence(
-		charDollar,
-		JoinStringPayloads(
-			UntilFail(
-				OneOf(
-					InRange('a', 'z'),
-					InRange('A', 'Z'),
-					InRange('0', '9'),
-					charUnderscore,
-				),
-			),
-		),
-	),
-	"variable path",
-)
-
 func variableReferenceParser(input []rune) Result[query.Function] {
-	res := variableReferencePattern(input)
-	if res.Err != nil {
-		return Fail[query.Function](res.Err, input)
+	if len(input) == 0 || input[0] != '$' {
+		return Fail[query.Function](newStaticError(input, expectedVarPath), input)
 	}
-	return Success(query.NewVarFunction(res.Payload[1]), res.Remaining)
+	n := identRunesLen(input[1:])
+	if n == 0 {
+		return Fail[query.Function](newStaticError(input[1:], expectedVarPath), input)
+	}
+	return Success(query.NewVarFunction(string(input[1:1+n])), input[1+n:])
 }
-
-var metadataReferencePattern = Expect(
-	Sequence(
-		Char('@'),
-		Optional(OneOf(
-			JoinStringPayloads(
-				UntilFail(
-					OneOf(
-						InRange('a', 'z'),
-						InRange('A', 'Z'),
-						InRange('0', '9'),
-						charUnderscore,
-					),
-				),
-			),
-			QuotedString,
-		)),
-	),
-	"metadata path",
-)
 
 func metadataReferenceParser(input []rune) Result[query.Function] {
-	res := metadataReferencePattern(input)
-	if res.Err != nil {
-		return Fail[query.Function](res.Err, input)
+	if len(input) == 0 || input[0] != '@' {
+		return Fail[query.Function](newStaticError(input, expectedMetaPath), input)
 	}
-	return Success(query.NewMetaFunction(res.Payload[1]), res.Remaining)
+	rem := input[1:]
+	if n := identRunesLen(rem); n > 0 {
+		return Success(query.NewMetaFunction(string(rem[:n])), rem[n:])
+	}
+	if len(rem) > 0 && rem[0] == '"' {
+		qRes := QuotedString(rem)
+		if qRes.Err != nil {
+			if qRes.Err.IsFatal() {
+				return Fail[query.Function](qRes.Err, input)
+			}
+			return Success(query.NewMetaFunction(""), rem)
+		}
+		return Success(query.NewMetaFunction(qRes.Payload), qRes.Remaining)
+	}
+	return Success(query.NewMetaFunction(""), rem)
 }
 
-var fieldReferenceRootPattern = Expect(
-	JoinStringPayloads(
-		UntilFail(
-			OneOf(
-				InRange('a', 'z'),
-				InRange('A', 'Z'),
-				InRange('0', '9'),
-				charUnderscore,
-			),
-		),
-	),
-	"field path",
-)
+var fieldReferenceRootPattern = identParser(expectedFieldPath)
 
 func fieldReferenceRootParser(pCtx Context) Func[query.Function] {
 	return func(input []rune) Result[query.Function] {
-		res := fieldReferenceRootPattern(input)
-		if res.Err != nil {
-			return Fail[query.Function](res.Err, input)
+		n := identRunesLen(input)
+		if n == 0 {
+			return Fail[query.Function](newStaticError(input, expectedFieldPath), input)
 		}
 
 		var fn query.Function
 
-		path := res.Payload
+		path := string(input[:n])
 		switch path {
 		case "this":
 			fn = query.NewFieldFunction("")
@@ -273,7 +300,7 @@ func fieldReferenceRootParser(pCtx Context) Func[query.Function] {
 			}
 		}
 
-		return Success(fn, res.Remaining)
+		return Success(fn, input[n:])
 	}
 }
 
@@ -314,62 +341,51 @@ func extractArgsParserResult(paramsDef query.Params, args []any) (*query.ParsedP
 	return parsedParams, nil
 }
 
-func methodParser(fn query.Function, pCtx Context) Func[query.Function] {
-	p := Sequence(FuncAsAny(Expect(SnakeCase, "method")), FuncAsAny(functionArgsParser(pCtx)))
-
-	return func(input []rune) Result[query.Function] {
-		res := p(input)
-		if res.Err != nil {
-			return Fail[query.Function](res.Err, input)
-		}
-
-		seqSlice := res.Payload
-
-		targetMethod := seqSlice[0].(string)
-		params, err := pCtx.Methods.Params(targetMethod)
-		if err != nil {
-			return Fail[query.Function](NewFatalError(res.Remaining, err), input)
-		}
-
-		parsedParams, err := extractArgsParserResult(params, seqSlice[1].([]any))
-		if err != nil {
-			return Fail[query.Function](NewFatalError(res.Remaining, err), input)
-		}
-
-		method, err := pCtx.InitMethod(targetMethod, fn, parsedParams)
-		if err != nil {
-			return Fail[query.Function](NewFatalError(res.Remaining, err), input)
-		}
-		return Success(method, res.Remaining)
-	}
+func functionParser(pCtx Context) Func[query.Function] {
+	return functionParserWithQuery(pCtx, queryParser(pCtx))
 }
 
-func functionParser(pCtx Context) Func[query.Function] {
-	p := Sequence(FuncAsAny(Expect(SnakeCase, "function")), FuncAsAny(functionArgsParser(pCtx)))
+func functionParserWithQuery(pCtx Context, qParser Func[query.Function]) Func[query.Function] {
+	argsParser := functionArgsParserWithQuery(qParser)
 
 	return func(input []rune) Result[query.Function] {
-		res := p(input)
-		if res.Err != nil {
-			return Fail[query.Function](res.Err, input)
+		sn := 0
+		for sn < len(input) {
+			r := input[sn]
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+				sn++
+				continue
+			}
+			break
+		}
+		if sn == 0 {
+			return Fail[query.Function](newStaticError(input, expectedFunction), input)
+		}
+		afterName := input[sn:]
+		if len(afterName) == 0 || afterName[0] != '(' {
+			return Fail[query.Function](newStaticError(afterName, expectedFunctionArgs), input)
 		}
 
-		seqSlice := res.Payload
+		aRes := argsParser(afterName)
+		if aRes.Err != nil {
+			return Fail[query.Function](aRes.Err, input)
+		}
 
-		targetFunc := seqSlice[0].(string)
+		targetFunc := string(input[:sn])
 		params, err := pCtx.Functions.Params(targetFunc)
 		if err != nil {
-			return Fail[query.Function](NewFatalError(res.Remaining, err), input)
+			return Fail[query.Function](NewFatalError(aRes.Remaining, err), input)
 		}
 
-		parsedParams, err := extractArgsParserResult(params, seqSlice[1].([]any))
+		parsedParams, err := extractArgsParserResult(params, aRes.Payload)
 		if err != nil {
-			return Fail[query.Function](NewFatalError(res.Remaining, err), input)
+			return Fail[query.Function](NewFatalError(aRes.Remaining, err), input)
 		}
 
 		fn, err := pCtx.InitFunction(targetFunc, parsedParams)
 		if err != nil {
-			return Fail[query.Function](NewFatalError(res.Remaining, err), input)
+			return Fail[query.Function](NewFatalError(aRes.Remaining, err), input)
 		}
-		return Success(fn, res.Remaining)
+		return Success(fn, aRes.Remaining)
 	}
 }

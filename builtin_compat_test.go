@@ -111,6 +111,142 @@ func TestUpstreamCompatRegressions(t *testing.T) {
 			mapping:           `root = nanoid(0, "abc")`,
 			execErrorContains: "size must be positive integer",
 		},
+		{
+			name:    "nested lambdas with outer context and this access",
+			mapping: `root.out = this.outer.map_each(x -> this.inner.map_each(y -> x * 10 + y + this.base))`,
+			input: map[string]any{
+				"outer": []any{int64(1), int64(2)},
+				"inner": []any{int64(3), int64(4)},
+				"base":  int64(100),
+			},
+			output: map[string]any{
+				"out": []any{
+					[]any{int64(113), int64(114)},
+					[]any{int64(123), int64(124)},
+				},
+			},
+		},
+		{
+			name:    "discard lambda parameter preserves this",
+			mapping: `root.out = this.nums.map_each(_ -> this.base)`,
+			input: map[string]any{
+				"nums": []any{int64(1), int64(2)},
+				"base": "ok",
+			},
+			output: map[string]any{
+				"out": []any{"ok", "ok"},
+			},
+		},
+		{
+			name:    "shorthand single root if expression",
+			mapping: `if this.ok { "yes" } else { "no" }`,
+			input:   map[string]any{"ok": true},
+			output:  "yes",
+		},
+		{
+			name:    "shorthand single root match expression",
+			mapping: `match this.v { 1 => "one", _ => "other" }`,
+			input:   map[string]any{"v": int64(1)},
+			output:  "one",
+		},
+		{
+			name: "identifiers prefixed with statement keywords",
+			mapping: `
+root.let_val = this.let_val
+root.meta_val = this.meta_val
+root.map_val = this.map_val
+root.if_val = this.if_val
+root.match_val = this.match_val
+root.import_val = this.import_val
+`,
+			input: map[string]any{
+				"let_val":    int64(1),
+				"meta_val":   int64(2),
+				"map_val":    int64(3),
+				"if_val":     int64(4),
+				"match_val":  int64(5),
+				"import_val": int64(6),
+			},
+			output: map[string]any{
+				"let_val":    int64(1),
+				"meta_val":   int64(2),
+				"map_val":    int64(3),
+				"if_val":     int64(4),
+				"match_val":  int64(5),
+				"import_val": int64(6),
+			},
+		},
+		{
+			name:    "literal method tails and double negation",
+			mapping: `root.s = 123.string()` + "\n" + `root.b = true.not()` + "\n" + `root.n = --5`,
+			output: map[string]any{
+				"s": "123",
+				"b": false,
+				"n": int64(5),
+			},
+		},
+		{
+			name:    "quoted target path segments with dots tildes and empty key",
+			mapping: `root."a.b"."c~d" = 1` + "\n" + `root."" = 2`,
+			output: map[string]any{
+				"a.b": map[string]any{"c~d": int64(1)},
+				"":    int64(2),
+			},
+		},
+		{
+			name:    "apply isolates variables when map has no let",
+			mapping: "map m { root.v = $outer.catch(\"isolated\") }\nlet outer = \"secret\"\nroot = this.apply(\"m\")",
+			input:   map[string]any{},
+			output:  map[string]any{"v": "isolated"},
+		},
+		{
+			name:    "apply with let inside map allocates isolated vars",
+			mapping: "map m {\n  let x = this.n * 2\n  root.v = $x\n}\nroot = this.apply(\"m\")",
+			input:   map[string]any{"n": int64(7)},
+			output:  map[string]any{"v": int64(14)},
+		},
+		{
+			name:    "dynamic merge and assign with non-object are no-ops",
+			mapping: "root.m = this.a.merge(this.n)\nroot.as = this.a.assign(this.n)",
+			input: map[string]any{
+				"a": map[string]any{"k": int64(1)},
+				"n": int64(99),
+			},
+			output: map[string]any{
+				"m":  map[string]any{"k": int64(1)},
+				"as": map[string]any{"k": int64(1)},
+			},
+		},
+		{
+			name:              "dynamic merge error format preserved",
+			mapping:           `root = this.a.merge($missing)`,
+			input:             map[string]any{"a": map[string]any{"k": int64(1)}},
+			execErrorContains: "method 'merge': failed to extract input arg 'with': variable 'missing' undefined",
+		},
+		{
+			name:    "sort_by single element and empty array",
+			mapping: "root.empty = [].sort_by(x -> x.k)\nroot.one = [{\"k\": 1}].sort_by(x -> x.k)",
+			output: map[string]any{
+				"empty": []any{},
+				"one":   []any{map[string]any{"k": int64(1)}},
+			},
+		},
+		{
+			name:              "sort_by mixed types errors",
+			mapping:           `root = this.items.sort_by(x -> x.k)`,
+			input:             map[string]any{"items": []any{map[string]any{"k": int64(1)}, map[string]any{"k": "two"}}},
+			execErrorContains: "sort_by element",
+		},
+		{
+			name:    "crlf and comments in mapping",
+			mapping: "# header comment\r\nroot.a = 1 # inline comment\r\nroot.b = 2\r\n",
+			output:  map[string]any{"a": int64(1), "b": int64(2)},
+		},
+		{
+			name:               "trailing comment without newline still errors",
+			mapping:            `root.a = 1 # no newline`,
+			parseErrorContains: "expected line break",
+		},
 	}
 
 	for _, tc := range tests {

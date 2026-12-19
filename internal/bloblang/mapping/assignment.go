@@ -179,40 +179,45 @@ func (j *JSONAssignment) Apply(val any, ctx AssignmentContext) error {
 		*ctx.Value = map[string]any{}
 	}
 
-	gObj := gabs.Wrap(*ctx.Value)
 	if deleted {
-		if len(j.path) > 0 {
-			_ = gObj.Delete(j.path...)
-		}
-	} else {
-		_, err := gObj.Set(val, j.path...)
-		if errors.Is(err, gabs.ErrRootArrayAppend) {
-			if s, ok := (*ctx.Value).([]any); ok {
-				newPath := make([]string, len(j.path))
-				copy(newPath, j.path)
-				newPath[0] = strconv.Itoa(len(s))
-				gObj = gabs.Wrap(append(s, map[string]any{}))
-				_, err = gObj.Set(val, newPath...)
-			}
-		}
-		if err != nil {
-			if errors.Is(err, gabs.ErrPathCollision) {
-				culprit, typeStr := findTheNonObject(gObj, false, j.path...)
-				if culprit == "" {
-					return fmt.Errorf(
-						"unable to set target path %v as the value of the root was a non-object type (%v)",
-						query.SliceToDotPath(j.path...), typeStr,
-					)
-				}
-				return fmt.Errorf(
-					"unable to set target path %v as the value of %v was a non-object type (%v)",
-					query.SliceToDotPath(j.path...), culprit, typeStr,
-				)
-			}
-			return fmt.Errorf("unable to set target path %v: %w", query.SliceToDotPath(j.path...), err)
+		newRoot, _ := gabs.DeleteRaw(*ctx.Value, j.path...)
+		*ctx.Value = newRoot
+		return nil
+	}
+
+	if len(j.path) == 1 {
+		if m, ok := (*ctx.Value).(map[string]any); ok {
+			m[j.path[0]] = val
+			return nil
 		}
 	}
-	*ctx.Value = gObj.Data()
+
+	newRoot, err := gabs.SetRaw(*ctx.Value, val, j.path...)
+	if errors.Is(err, gabs.ErrRootArrayAppend) {
+		if s, ok := (*ctx.Value).([]any); ok {
+			newPath := make([]string, len(j.path))
+			copy(newPath, j.path)
+			newPath[0] = strconv.Itoa(len(s))
+			newRoot, err = gabs.SetRaw(append(s, map[string]any{}), val, newPath...)
+		}
+	}
+	if err != nil {
+		if errors.Is(err, gabs.ErrPathCollision) {
+			culprit, typeStr := findTheNonObject(gabs.Wrap(*ctx.Value), false, j.path...)
+			if culprit == "" {
+				return fmt.Errorf(
+					"unable to set target path %v as the value of the root was a non-object type (%v)",
+					query.SliceToDotPath(j.path...), typeStr,
+				)
+			}
+			return fmt.Errorf(
+				"unable to set target path %v as the value of %v was a non-object type (%v)",
+				query.SliceToDotPath(j.path...), culprit, typeStr,
+			)
+		}
+		return fmt.Errorf("unable to set target path %v: %w", query.SliceToDotPath(j.path...), err)
+	}
+	*ctx.Value = newRoot
 	return nil
 }
 

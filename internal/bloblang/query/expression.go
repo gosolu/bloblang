@@ -29,11 +29,8 @@ func NewMatchCase(caseFn, queryFn Function) MatchCase {
 func NewMatchFunction(contextFn Function, cases ...MatchCase) Function {
 	if contextFn == nil {
 		contextFn = ClosureFunction("this", func(ctx FunctionContext) (any, error) {
-			var value any
-			if v := ctx.Value(); v != nil {
-				value = *v
-			}
-			return value, nil
+			val, _ := ctx.ValueRaw()
+			return val, nil
 		}, nil)
 	}
 	return ClosureFunction("match expression", func(ctx FunctionContext) (any, error) {
@@ -164,14 +161,43 @@ func (n *NamedContextFunction) Annotation() string {
 // Exec executes the wrapped query function with the context captured under an
 // alias.
 func (n *NamedContextFunction) Exec(ctx FunctionContext) (any, error) {
-	v, nextCtx := ctx.PopValue()
-	if v == nil {
+	var v any
+	if ctx.hasValue {
+		v = ctx.value
+	} else if ctx.valueFn != nil {
+		if vp := ctx.valueFn(); vp != nil {
+			v = *vp
+		} else {
+			return nil, fmt.Errorf("failed to capture context %v: %w", n.name, ErrNoContext{})
+		}
+	} else {
 		return nil, fmt.Errorf("failed to capture context %v: %w", n.name, ErrNoContext{})
 	}
-	if n.name != "_" {
-		nextCtx = nextCtx.WithNamedValue(n.name, *v)
+
+	if ctx.hasNextValue {
+		ctx.value = ctx.nextValue
+		ctx.hasValue = true
+		ctx.nextValue = nil
+		ctx.hasNextValue = false
+	} else {
+		ctx.value = nil
+		ctx.hasValue = false
 	}
-	return n.fn.Exec(nextCtx)
+
+	if n.name != "_" {
+		if !ctx.hasNamed {
+			ctx.namedName = n.name
+			ctx.namedVal = v
+			ctx.hasNamed = true
+		} else {
+			ctx.namedOverflow = &namedContextValue{
+				name:  n.name,
+				value: v,
+				next:  ctx.namedOverflow,
+			}
+		}
+	}
+	return n.fn.Exec(ctx)
 }
 
 // QueryTargets provides a summary of which fields the underlying query function

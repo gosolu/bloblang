@@ -13,6 +13,14 @@ import (
 	"github.com/gosolu/bloblang/internal/bloblang/query"
 )
 
+var (
+	expectedAssignment = []string{"assignment"}[:1:1]
+	expectedTargetPath = []string{"target path"}[:1:1]
+	expectedFrom       = []string{"from"}[:1:1]
+	expectedMap        = []string{"map"}[:1:1]
+	expectedImport     = []string{"import"}[:1:1]
+)
+
 // ParseMapping parses a bloblang mapping and returns an executor to run it, or
 // an error if the parsing fails.
 //
@@ -33,6 +41,9 @@ func ParseMapping(pCtx Context, expr string) (*mapping.Executor, *Error) {
 	if resExe.Err != nil && resExe.Err.IsFatal() {
 		return nil, resExe.Err
 	}
+	if resExe.Err == nil && len(resExe.Remaining) == 0 {
+		return resExe.Payload, nil
+	}
 	resSingle := singleRootMapping(pCtx)(in)
 
 	res := bestMatch(resExe, resSingle)
@@ -45,23 +56,116 @@ func ParseMapping(pCtx Context, expr string) (*mapping.Executor, *Error) {
 //------------------------------------------------------------------------------
 
 func mappingStatement(pCtx Context, enableMeta bool, maps map[string]query.Function) Func[mapping.Statement] {
-	toNilStatement := ZeroedFuncAs[string, mapping.Statement]
+	return mappingStatementWithQuery(pCtx, enableMeta, maps, queryParser(pCtx))
+}
 
-	var enabledStatements []Func[mapping.Statement]
-	if maps != nil {
-		enabledStatements = []Func[mapping.Statement]{
-			toNilStatement(importParser(pCtx, maps)),
-			toNilStatement(mapParser(pCtx, maps)),
-		}
-	}
-	enabledStatements = append(enabledStatements,
-		letStatementParser(pCtx),
-		metaStatementParser(pCtx, enableMeta),
-		plainMappingStatementParser(pCtx),
-		rootLevelIfExpressionParser(pCtx),
+var expectedTopLevelStmt = []string{"import", "map", "assignment"}[:3:3]
+
+func mappingStatementWithQuery(pCtx Context, enableMeta bool, maps map[string]query.Function, qParser Func[query.Function]) Func[mapping.Statement] {
+	var (
+		impP   Func[string]
+		mapP   Func[string]
+		letP   Func[mapping.Statement]
+		metaP  Func[mapping.Statement]
+		rootIf Func[mapping.Statement]
 	)
+	plainP := plainMappingStatementParserWithQuery(qParser)
 
-	return OneOf(enabledStatements...)
+	mergeErr := func(best, next *Error) *Error {
+		if best == nil || len(best.Input) > len(next.Input) {
+			return next
+		}
+		if len(best.Input) == len(next.Input) {
+			best.Add(next)
+		}
+		return best
+	}
+
+	return func(input []rune) Result[mapping.Statement] {
+		if len(input) == 0 {
+			if maps != nil {
+				return Fail[mapping.Statement](newStaticError(input, expectedTopLevelStmt), input)
+			}
+			return Fail[mapping.Statement](newStaticError(input, expectedAssignment), input)
+		}
+
+		var bestErr *Error
+		c := input[0]
+
+		if maps != nil {
+			if c == 'i' && hasRunePrefix(input, "import") {
+				if impP == nil {
+					impP = importParser(pCtx, maps)
+				}
+				res := impP(input)
+				if res.Err == nil || res.Err.IsFatal() {
+					return ResultInto[mapping.Statement](res)
+				}
+				bestErr = mergeErr(bestErr, res.Err)
+			}
+			if c == 'm' && hasRunePrefix(input, "map") {
+				if mapP == nil {
+					mapP = mapParserWithQuery(pCtx, maps, qParser)
+				}
+				res := mapP(input)
+				if res.Err == nil || res.Err.IsFatal() {
+					return ResultInto[mapping.Statement](res)
+				}
+				bestErr = mergeErr(bestErr, res.Err)
+			}
+		}
+
+		if c == 'l' && hasRunePrefix(input, "let") {
+			if letP == nil {
+				letP = letStatementParserWithQuery(qParser)
+			}
+			res := letP(input)
+			if res.Err == nil || res.Err.IsFatal() {
+				return res
+			}
+			bestErr = mergeErr(bestErr, res.Err)
+		}
+
+		if c == 'm' && hasRunePrefix(input, "meta") {
+			if metaP == nil {
+				metaP = metaStatementParserWithQuery(qParser, enableMeta)
+			}
+			res := metaP(input)
+			if res.Err == nil || res.Err.IsFatal() {
+				return res
+			}
+			bestErr = mergeErr(bestErr, res.Err)
+		}
+
+		if res := plainP(input); res.Err == nil || res.Err.IsFatal() {
+			return res
+		} else {
+			bestErr = mergeErr(bestErr, res.Err)
+		}
+
+		if c == 'i' && hasRunePrefix(input, "if") {
+			if rootIf == nil {
+				rootIf = rootLevelIfExpressionParserWithQuery(pCtx, qParser)
+			}
+			res := rootIf(input)
+			if res.Err == nil || res.Err.IsFatal() {
+				return res
+			}
+			bestErr = mergeErr(bestErr, res.Err)
+		}
+
+		if bestErr == nil {
+			if maps != nil {
+				bestErr = newStaticError(input, expectedTopLevelStmt)
+			} else {
+				bestErr = newStaticError(input, expectedAssignment)
+			}
+		} else if len(bestErr.Input) == len(input) && maps != nil {
+			// Match OneOf's expected list at start of statement: import, map, assignment.
+			bestErr = newStaticError(input, expectedTopLevelStmt)
+		}
+		return Fail[mapping.Statement](bestErr, input)
+	}
 }
 
 func parseExecutor(pCtx Context) Func[*mapping.Executor] {
@@ -69,9 +173,10 @@ func parseExecutor(pCtx Context) Func[*mapping.Executor] {
 		maps := map[string]query.Function{}
 		statements := []mapping.Statement{}
 
-		statementPattern := mappingStatement(pCtx, true, maps)
+		qParser := queryParser(pCtx)
+		statementPattern := mappingStatementWithQuery(pCtx, true, maps, qParser)
 
-		res := statementPattern(DiscardedWhitespaceNewlineComments(input).Remaining)
+		res := statementPattern(discardWhitespaceNewlineComments(input))
 		if res.Err != nil {
 			res.Remaining = input
 			return ResultInto[*mapping.Executor](res)
@@ -81,7 +186,7 @@ func parseExecutor(pCtx Context) Func[*mapping.Executor] {
 		}
 
 		for {
-			if res.Remaining = Discard(SpacesAndTabs)(res.Remaining).Remaining; len(res.Remaining) == 0 {
+			if res.Remaining = discardSpacesAndTabs(res.Remaining); len(res.Remaining) == 0 {
 				break
 			}
 
@@ -91,7 +196,7 @@ func parseExecutor(pCtx Context) Func[*mapping.Executor] {
 				res.Remaining = tmpRes.Remaining
 			}
 
-			if res.Remaining = DiscardedWhitespaceNewlineComments(res.Remaining).Remaining; len(res.Remaining) == 0 {
+			if res.Remaining = discardWhitespaceNewlineComments(res.Remaining); len(res.Remaining) == 0 {
 				break
 			}
 
@@ -106,17 +211,21 @@ func parseExecutor(pCtx Context) Func[*mapping.Executor] {
 	}
 }
 
-func singleRootImport(pCtx Context) Func[*mapping.Executor] {
-	parser := TakeOnly(3, Sequence(
-		DiscardedWhitespaceNewlineComments,
-		Term("from"),
-		SpacesAndTabs,
-		QuotedString,
-		DiscardedWhitespaceNewlineComments,
-	))
+var singleRootImportPattern = TakeOnly(3, Sequence(
+	DiscardedWhitespaceNewlineComments,
+	Term("from"),
+	SpacesAndTabs,
+	QuotedString,
+	DiscardedWhitespaceNewlineComments,
+))
 
+func singleRootImport(pCtx Context) Func[*mapping.Executor] {
 	return func(input []rune) Result[*mapping.Executor] {
-		res := parser(input)
+		trimmed := discardWhitespaceNewlineComments(input)
+		if len(trimmed) < 4 || trimmed[0] != 'f' || trimmed[1] != 'r' || trimmed[2] != 'o' || trimmed[3] != 'm' {
+			return Fail[*mapping.Executor](newStaticError(trimmed, expectedFrom), input)
+		}
+		res := singleRootImportPattern(input)
 		if res.Err != nil {
 			return Fail[*mapping.Executor](res.Err, input)
 		}
@@ -143,7 +252,7 @@ func singleRootImport(pCtx Context) Func[*mapping.Executor] {
 
 func singleRootMapping(pCtx Context) Func[*mapping.Executor] {
 	return func(input []rune) Result[*mapping.Executor] {
-		res := queryParser(pCtx)(DiscardedWhitespaceNewlineComments(input).Remaining)
+		res := queryParser(pCtx)(discardWhitespaceNewlineComments(input))
 		if res.Err != nil {
 			return Fail[*mapping.Executor](res.Err, input)
 		}
@@ -152,9 +261,9 @@ func singleRootMapping(pCtx Context) Func[*mapping.Executor] {
 		assignmentRunes := input[:len(input)-len(res.Remaining)]
 
 		// Remove all tailing whitespace and ensure no remaining input.
-		testRes := DiscardedWhitespaceNewlineComments(res.Remaining)
-		if len(testRes.Remaining) > 0 {
-			assignmentRunes := DiscardedWhitespaceNewlineComments(assignmentRunes).Remaining
+		testRem := discardWhitespaceNewlineComments(res.Remaining)
+		if len(testRem) > 0 {
+			assignmentRunes := discardWhitespaceNewlineComments(assignmentRunes)
 
 			var assignmentStr string
 			if len(assignmentRunes) > 12 {
@@ -164,7 +273,7 @@ func singleRootMapping(pCtx Context) Func[*mapping.Executor] {
 			}
 
 			expStr := fmt.Sprintf("the mapping to end here as the beginning is shorthand for `root = %v`, but this shorthand form cannot be followed with more assignments", assignmentStr)
-			return Fail[*mapping.Executor](NewError(testRes.Remaining, expStr), input)
+			return Fail[*mapping.Executor](NewError(testRem, expStr), input)
 		}
 
 		stmt := mapping.NewSingleStatement(input, mapping.NewJSONAssignment(), fn)
@@ -174,16 +283,7 @@ func singleRootMapping(pCtx Context) Func[*mapping.Executor] {
 
 //------------------------------------------------------------------------------
 
-var varNameParser = JoinStringPayloads(
-	UntilFail(
-		OneOf(
-			InRange('a', 'z'),
-			InRange('A', 'Z'),
-			InRange('0', '9'),
-			charUnderscore,
-		),
-	),
-)
+var varNameParser = identParser(expectedIdentDefault)
 
 var importParserComb = TakeOnly(2, Sequence(
 	Term("import"),
@@ -198,6 +298,9 @@ var importParserComb = TakeOnly(2, Sequence(
 
 func importParser(pCtx Context, maps map[string]query.Function) Func[string] {
 	return func(input []rune) Result[string] {
+		if len(input) < 6 || input[0] != 'i' || input[1] != 'm' || input[2] != 'p' || input[3] != 'o' || input[4] != 'r' || input[5] != 't' {
+			return Fail[string](newStaticError(input, expectedImport), input)
+		}
 		res := importParserComb(input)
 		if res.Err != nil {
 			return res
@@ -247,7 +350,7 @@ func importParser(pCtx Context, maps map[string]query.Function) Func[string] {
 	}
 }
 
-func mapParser(pCtx Context, maps map[string]query.Function) Func[string] {
+func mapParserWithQuery(pCtx Context, maps map[string]query.Function, qParser Func[query.Function]) Func[string] {
 	p := Sequence(
 		FuncAsAny(Term("map")),
 		FuncAsAny(SpacesAndTabs),
@@ -268,7 +371,7 @@ func mapParser(pCtx Context, maps map[string]query.Function) Func[string] {
 				DiscardedWhitespaceNewlineComments,
 			),
 			// Prevent imports, maps and metadata assignments.
-			mappingStatement(pCtx, false, nil),
+			mappingStatementWithQuery(pCtx, false, nil, qParser),
 			Sequence(
 				Discard(SpacesAndTabs),
 				NewlineAllowComment,
@@ -282,6 +385,9 @@ func mapParser(pCtx Context, maps map[string]query.Function) Func[string] {
 	)
 
 	return func(input []rune) Result[string] {
+		if len(input) < 3 || input[0] != 'm' || input[1] != 'a' || input[2] != 'p' {
+			return Fail[string](newStaticError(input, expectedMap), input)
+		}
 		res := p(input)
 		if res.Err != nil {
 			return Fail[string](res.Err, input)
@@ -307,7 +413,7 @@ func mapParser(pCtx Context, maps map[string]query.Function) Func[string] {
 	}
 }
 
-func letStatementParser(pCtx Context) Func[mapping.Statement] {
+func letStatementParserWithQuery(qParser Func[query.Function]) Func[mapping.Statement] {
 	p := Sequence(
 		FuncAsAny(Expect(Term("let"), "assignment")),
 		FuncAsAny(SpacesAndTabs),
@@ -324,10 +430,13 @@ func letStatementParser(pCtx Context) Func[mapping.Statement] {
 		FuncAsAny(SpacesAndTabs),
 		FuncAsAny(charEquals),
 		FuncAsAny(SpacesAndTabs),
-		FuncAsAny(queryParser(pCtx)),
+		FuncAsAny(qParser),
 	)
 
 	return func(input []rune) Result[mapping.Statement] {
+		if len(input) < 3 || input[0] != 'l' || input[1] != 'e' || input[2] != 't' {
+			return Fail[mapping.Statement](newStaticError(input, expectedAssignment), input)
+		}
 		res := p(input)
 		if res.Err != nil {
 			return Fail[mapping.Statement](res.Err, input)
@@ -340,18 +449,9 @@ func letStatementParser(pCtx Context) Func[mapping.Statement] {
 	}
 }
 
-var nameLiteralParser = JoinStringPayloads(
-	UntilFail(
-		OneOf(
-			InRange('a', 'z'),
-			InRange('A', 'Z'),
-			InRange('0', '9'),
-			charUnderscore,
-		),
-	),
-)
+var nameLiteralParser = identParser(expectedIdentDefault)
 
-func metaStatementParser(pCtx Context, enabled bool) Func[mapping.Statement] {
+func metaStatementParserWithQuery(qParser Func[query.Function], enabled bool) Func[mapping.Statement] {
 	p := Sequence(
 		FuncAsAny(Expect(Term("meta"), "assignment")),
 		FuncAsAny(SpacesAndTabs),
@@ -363,10 +463,13 @@ func metaStatementParser(pCtx Context, enabled bool) Func[mapping.Statement] {
 		FuncAsAny(Optional(SpacesAndTabs)),
 		FuncAsAny(charEquals),
 		FuncAsAny(SpacesAndTabs),
-		FuncAsAny(queryParser(pCtx)),
+		FuncAsAny(qParser),
 	)
 
 	return func(input []rune) Result[mapping.Statement] {
+		if len(input) < 4 || input[0] != 'm' || input[1] != 'e' || input[2] != 't' || input[3] != 'a' {
+			return Fail[mapping.Statement](newStaticError(input, expectedAssignment), input)
+		}
 		res := p(input)
 		if res.Err != nil {
 			return Fail[mapping.Statement](res.Err, input)
@@ -387,16 +490,7 @@ func metaStatementParser(pCtx Context, enabled bool) Func[mapping.Statement] {
 	}
 }
 
-var pathLiteralSegmentParser = JoinStringPayloads(
-	UntilFail(
-		OneOf(
-			InRange('a', 'z'),
-			InRange('A', 'Z'),
-			InRange('0', '9'),
-			charUnderscore,
-		),
-	),
-)
+var pathLiteralSegmentParser = identParser(expectedIdentDefault)
 
 func quotedPathLiteralSegmentParser(input []rune) Result[string] {
 	res := QuotedString(input)
@@ -405,68 +499,116 @@ func quotedPathLiteralSegmentParser(input []rune) Result[string] {
 	}
 
 	// Convert into a JSON pointer style path string.
-	rawSegment := strings.ReplaceAll(res.Payload, "~", "~0")
-	rawSegment = strings.ReplaceAll(rawSegment, ".", "~1")
+	rawSegment := res.Payload
+	if strings.ContainsAny(rawSegment, "~.") {
+		rawSegment = strings.ReplaceAll(rawSegment, "~", "~0")
+		rawSegment = strings.ReplaceAll(rawSegment, ".", "~1")
+	}
 
 	return Success(rawSegment, res.Remaining)
 }
 
-var pathParserPattern = Sequence(
-	FuncAsAny(Expect(pathLiteralSegmentParser, "assignment")),
-	FuncAsAny(Optional(
-		TakeOnly(1, Sequence(
-			ZeroedFuncAs[string, DelimitedResult[string, string]](charDot),
-			Delimited(
-				Expect(
-					OneOf(
-						quotedPathLiteralSegmentParser,
-						pathLiteralSegmentParser,
-					),
-					"target path",
-				),
-				charDot,
-			),
-		)),
-	)),
-)
-
 func pathParser(input []rune) Result[[]string] {
-	res := pathParserPattern(input)
-	if res.Err != nil {
-		return Fail[[]string](res.Err, input)
+	n := identRunesLen(input)
+	if n == 0 {
+		return Fail[[]string](newStaticError(input, expectedAssignment), input)
+	}
+	first := string(input[:n])
+	rem := input[n:]
+
+	if len(rem) == 0 || rem[0] != '.' {
+		return Success([]string{first}, rem)
 	}
 
-	sequence := res.Payload
-	path := []string{sequence[0].(string)}
+	// Parse optional `.segment(.segment)*`. If a non-fatal error occurs right
+	// after the leading `.`, backtrack to before `.` (matching Optional).
+	afterDot := rem[1:]
+	var segs []string
+	var firstSeg string
+	var nextRem []rune
 
-	if sequence[1] != nil {
-		pathParts := sequence[1].(DelimitedResult[string, string]).Primary
-		for _, p := range pathParts {
-			path = append(path, gabs.DotPathToSlice(p)...)
+	if len(afterDot) > 0 && afterDot[0] == '"' {
+		qRes := quotedPathLiteralSegmentParser(afterDot)
+		if qRes.Err != nil {
+			if qRes.Err.IsFatal() {
+				return Fail[[]string](qRes.Err, input)
+			}
+			return Success([]string{first}, rem)
+		}
+		firstSeg = qRes.Payload
+		nextRem = qRes.Remaining
+	} else if idLen := identRunesLen(afterDot); idLen > 0 {
+		firstSeg = string(afterDot[:idLen])
+		nextRem = afterDot[idLen:]
+	} else {
+		return Success([]string{first}, rem)
+	}
+
+	segs = make([]string, 0, 4)
+	segs = append(segs, first)
+	if strings.ContainsAny(firstSeg, ".~") {
+		segs = append(segs, gabs.DotPathToSlice(firstSeg)...)
+	} else {
+		segs = append(segs, firstSeg)
+	}
+	rem = nextRem
+
+	for len(rem) > 0 && rem[0] == '.' {
+		after := rem[1:]
+		var seg string
+		if len(after) > 0 && after[0] == '"' {
+			qRes := quotedPathLiteralSegmentParser(after)
+			if qRes.Err != nil {
+				if qRes.Err.IsFatal() {
+					return Fail[[]string](qRes.Err, input)
+				}
+				return Success([]string{first}, input[n:])
+			}
+			seg = qRes.Payload
+			rem = qRes.Remaining
+		} else if idLen := identRunesLen(after); idLen > 0 {
+			seg = string(after[:idLen])
+			rem = after[idLen:]
+		} else {
+			return Success([]string{first}, input[n:])
+		}
+		if strings.ContainsAny(seg, ".~") {
+			segs = append(segs, gabs.DotPathToSlice(seg)...)
+		} else {
+			segs = append(segs, seg)
 		}
 	}
 
-	return Success(path, res.Remaining)
+	return Success(segs, rem)
 }
 
-func plainMappingStatementParser(pCtx Context) Func[mapping.Statement] {
-	p := Sequence(
-		FuncAsAny(pathParser),
-		FuncAsAny(SpacesAndTabs),
-		FuncAsAny(charEquals),
-		FuncAsAny(SpacesAndTabs),
-		FuncAsAny(queryParser(pCtx)),
-	)
+var expectedEquals = []string{"="}[:1:1]
 
+func plainMappingStatementParserWithQuery(qParser Func[query.Function]) Func[mapping.Statement] {
 	return func(input []rune) Result[mapping.Statement] {
-		res := p(input)
-		if res.Err != nil {
-			return Fail[mapping.Statement](res.Err, input)
+		pathRes := pathParser(input)
+		if pathRes.Err != nil {
+			return Fail[mapping.Statement](pathRes.Err, input)
+		}
+		rem := pathRes.Remaining
+		sp1 := discardSpacesAndTabs(rem)
+		if len(sp1) == len(rem) {
+			return Fail[mapping.Statement](newStaticError(rem, expectedWhitespace), input)
+		}
+		if len(sp1) == 0 || sp1[0] != '=' {
+			return Fail[mapping.Statement](newStaticError(sp1, expectedEquals), input)
+		}
+		afterEq := sp1[1:]
+		sp2 := discardSpacesAndTabs(afterEq)
+		if len(sp2) == len(afterEq) {
+			return Fail[mapping.Statement](newStaticError(afterEq, expectedWhitespace), input)
+		}
+		qRes := qParser(sp2)
+		if qRes.Err != nil {
+			return Fail[mapping.Statement](qRes.Err, input)
 		}
 
-		resSlice := res.Payload
-		path := resSlice[0].([]string)
-
+		path := pathRes.Payload
 		// TODO V5: Enforce root here
 		if len(path) > 0 && path[0] == "root" {
 			path = path[1:]
@@ -475,7 +617,7 @@ func plainMappingStatementParser(pCtx Context) Func[mapping.Statement] {
 		return Success[mapping.Statement](mapping.NewSingleStatement(
 			input,
 			mapping.NewJSONAssignment(path...),
-			resSlice[4].(query.Function),
-		), res.Remaining)
+			qRes.Payload,
+		), qRes.Remaining)
 	}
 }

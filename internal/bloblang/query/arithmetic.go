@@ -163,7 +163,7 @@ func numberDegradationFunc[T any](
 func prodOp(op ArithmeticOperator) (arithmeticOpFunc[any], bool) {
 	switch op {
 	case ArithmeticMul:
-		return numberDegradationFunc(op,
+		fallback := numberDegradationFunc(op,
 			func(lhs, rhs uint64) (any, error) {
 				return lhs * rhs, nil
 			},
@@ -173,10 +173,44 @@ func prodOp(op ArithmeticOperator) (arithmeticOpFunc[any], bool) {
 			func(lhs, rhs float64) (any, error) {
 				return lhs * rhs, nil
 			},
-		), true
+		)
+		return func(lFn, rFn Function, left, right any) (any, error) {
+			switch l := left.(type) {
+			case int64:
+				switch r := right.(type) {
+				case int64:
+					return l * r, nil
+				case float64:
+					return float64(l) * r, nil
+				}
+			case float64:
+				switch r := right.(type) {
+				case float64:
+					return l * r, nil
+				case int64:
+					return l * float64(r), nil
+				}
+			}
+			return fallback(lFn, rFn, left, right)
+		}, true
 	case ArithmeticDiv:
 		// Only executes on float values.
 		return func(lFn, rFn Function, left, right any) (any, error) {
+			if l, ok := left.(float64); ok {
+				if r, ok := right.(float64); ok {
+					if r == 0 {
+						return nil, ErrFrom(ErrDivideByZero, rFn)
+					}
+					return l / r, nil
+				}
+			} else if l, ok := left.(int64); ok {
+				if r, ok := right.(int64); ok {
+					if r == 0 {
+						return nil, ErrFrom(ErrDivideByZero, rFn)
+					}
+					return float64(l) / float64(r), nil
+				}
+			}
 			lhs, err := value.IGetNumber(left)
 			if err != nil {
 				return nil, NewTypeMismatch(op.String(), lFn, rFn, left, right)
@@ -193,6 +227,14 @@ func prodOp(op ArithmeticOperator) (arithmeticOpFunc[any], bool) {
 	case ArithmeticMod:
 		// Only executes on integer values.
 		return func(lFn, rFn Function, left, right any) (any, error) {
+			if l, ok := left.(int64); ok {
+				if r, ok := right.(int64); ok {
+					if r == 0 {
+						return nil, ErrFrom(ErrDivideByZero, rFn)
+					}
+					return l % r, nil
+				}
+			}
 			lhs, err := value.IGetInt(left)
 			if err != nil {
 				return nil, NewTypeMismatch(op.String(), lFn, rFn, left, right)
@@ -225,24 +267,45 @@ func sumOp(op ArithmeticOperator) (arithmeticOpFunc[any], bool) {
 			},
 		)
 		return func(lFn, rFn Function, left, right any) (any, error) {
-			switch left.(type) {
-			case float64, int, int64, uint64, json.Number:
+			switch l := left.(type) {
+			case int64:
+				switch r := right.(type) {
+				case int64:
+					return l + r, nil
+				case float64:
+					return float64(l) + r, nil
+				}
 				return numberAdd(lFn, rFn, left, right)
-			case string, []byte:
-				lhs, err := value.IGetString(left)
-				if err != nil {
-					return nil, NewTypeMismatch(op.String(), lFn, rFn, left, right)
+			case float64:
+				switch r := right.(type) {
+				case float64:
+					return l + r, nil
+				case int64:
+					return l + float64(r), nil
+				}
+				return numberAdd(lFn, rFn, left, right)
+			case string:
+				if r, ok := right.(string); ok {
+					return l + r, nil
 				}
 				rhs, err := value.IGetString(right)
 				if err != nil {
 					return nil, NewTypeMismatch(op.String(), lFn, rFn, left, right)
 				}
-				return lhs + rhs, nil
+				return l + rhs, nil
+			case int, uint64, json.Number:
+				return numberAdd(lFn, rFn, left, right)
+			case []byte:
+				rhs, err := value.IGetString(right)
+				if err != nil {
+					return nil, NewTypeMismatch(op.String(), lFn, rFn, left, right)
+				}
+				return string(l) + rhs, nil
 			}
 			return nil, NewTypeMismatch(op.String(), lFn, rFn, left, right)
 		}, true
 	case ArithmeticSub:
-		return numberDegradationFunc(op,
+		fallback := numberDegradationFunc(op,
 			func(lhs, rhs uint64) (any, error) {
 				return lhs - rhs, nil
 			},
@@ -252,7 +315,26 @@ func sumOp(op ArithmeticOperator) (arithmeticOpFunc[any], bool) {
 			func(lhs, rhs float64) (any, error) {
 				return lhs - rhs, nil
 			},
-		), true
+		)
+		return func(lFn, rFn Function, left, right any) (any, error) {
+			switch l := left.(type) {
+			case int64:
+				switch r := right.(type) {
+				case int64:
+					return l - r, nil
+				case float64:
+					return float64(l) - r, nil
+				}
+			case float64:
+				switch r := right.(type) {
+				case float64:
+					return l - r, nil
+				case int64:
+					return l - float64(r), nil
+				}
+			}
+			return fallback(lFn, rFn, left, right)
+		}, true
 	}
 	return nil, false
 }
@@ -316,14 +398,9 @@ func compareGenericFn(op ArithmeticOperator) func(lhs, rhs any) bool {
 }
 
 func compareOp(op ArithmeticOperator) (arithmeticOpFunc[bool], bool) {
-	if _, exists := map[ArithmeticOperator]struct{}{
-		ArithmeticEq:  {},
-		ArithmeticNeq: {},
-		ArithmeticGt:  {},
-		ArithmeticGte: {},
-		ArithmeticLt:  {},
-		ArithmeticLte: {},
-	}[op]; !exists {
+	switch op {
+	case ArithmeticEq, ArithmeticNeq, ArithmeticGt, ArithmeticGte, ArithmeticLt, ArithmeticLte:
+	default:
 		return nil, false
 	}
 
@@ -344,6 +421,38 @@ func compareOp(op ArithmeticOperator) (arithmeticOpFunc[bool], bool) {
 	genericOpFn := compareGenericFn(op)
 
 	return func(lFn, rFn Function, left, right any) (bool, error) {
+		switch l := left.(type) {
+		case int64:
+			switch r := right.(type) {
+			case int64:
+				return intCompareFn(l, r), nil
+			case float64:
+				return floatCompareFn(float64(l), r), nil
+			}
+		case float64:
+			switch r := right.(type) {
+			case float64:
+				return floatCompareFn(l, r), nil
+			case int64:
+				return floatCompareFn(l, float64(r)), nil
+			}
+		case uint64:
+			if r, ok := right.(uint64); ok {
+				return uintCompareFn(l, r), nil
+			}
+		case string:
+			if r, ok := right.(string); ok {
+				return strOpFn(l, r), nil
+			}
+		case bool:
+			if r, ok := right.(bool); ok {
+				if boolOpFn == nil {
+					return false, NewTypeMismatch(op.String(), lFn, rFn, left, right)
+				}
+				return boolOpFn(l, r), nil
+			}
+		}
+
 		switch lhs := value.RestrictForComparison(left).(type) {
 		case string:
 			if strOpFn == nil {

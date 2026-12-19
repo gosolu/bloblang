@@ -3,118 +3,132 @@
 package parser
 
 import (
-	"fmt"
-
 	"github.com/gosolu/bloblang/internal/bloblang/query"
 )
 
-var arithmeticOpPattern = OneOf(
-	Char('+'),
-	Char('-'),
-	Char('/'),
-	Char('*'),
-	Char('%'),
-	Term("&&"),
-	Term("||"),
-	Term("=="),
-	Term("!="),
-	Term(">="),
-	Term("<="),
-	Char('>'),
-	Char('<'),
-	Char('|'),
-)
+var expectedArithOps = []string{"+", "-", "/", "*", "%", "&&", "||", "==", "!=", ">=", "<=", ">", "<", "|"}[:14:14]
+
+func parseArithmeticOp(input []rune) (query.ArithmeticOperator, []rune, bool) {
+	if len(input) == 0 {
+		return 0, input, false
+	}
+	switch input[0] {
+	case '+':
+		return query.ArithmeticAdd, input[1:], true
+	case '-':
+		return query.ArithmeticSub, input[1:], true
+	case '/':
+		return query.ArithmeticDiv, input[1:], true
+	case '*':
+		return query.ArithmeticMul, input[1:], true
+	case '%':
+		return query.ArithmeticMod, input[1:], true
+	case '&':
+		if len(input) >= 2 && input[1] == '&' {
+			return query.ArithmeticAnd, input[2:], true
+		}
+	case '|':
+		if len(input) >= 2 && input[1] == '|' {
+			return query.ArithmeticOr, input[2:], true
+		}
+		return query.ArithmeticPipe, input[1:], true
+	case '=':
+		if len(input) >= 2 && input[1] == '=' {
+			return query.ArithmeticEq, input[2:], true
+		}
+	case '!':
+		if len(input) >= 2 && input[1] == '=' {
+			return query.ArithmeticNeq, input[2:], true
+		}
+	case '>':
+		if len(input) >= 2 && input[1] == '=' {
+			return query.ArithmeticGte, input[2:], true
+		}
+		return query.ArithmeticGt, input[1:], true
+	case '<':
+		if len(input) >= 2 && input[1] == '=' {
+			return query.ArithmeticLte, input[2:], true
+		}
+		return query.ArithmeticLt, input[1:], true
+	}
+	return 0, input, false
+}
 
 func arithmeticOpParser(input []rune) Result[query.ArithmeticOperator] {
-	res := arithmeticOpPattern(input)
-	if res.Err != nil {
-		return Fail[query.ArithmeticOperator](res.Err, input)
+	op, rem, ok := parseArithmeticOp(input)
+	if !ok {
+		return Fail[query.ArithmeticOperator](newStaticError(input, expectedArithOps), input)
 	}
+	return Success(op, rem)
+}
 
-	outRes := ResultInto[query.ArithmeticOperator](res)
-	switch res.Payload {
-	case "+":
-		outRes.Payload = query.ArithmeticAdd
-	case "-":
-		outRes.Payload = query.ArithmeticSub
-	case "/":
-		outRes.Payload = query.ArithmeticDiv
-	case "*":
-		outRes.Payload = query.ArithmeticMul
-	case "%":
-		outRes.Payload = query.ArithmeticMod
-	case "==":
-		outRes.Payload = query.ArithmeticEq
-	case "!=":
-		outRes.Payload = query.ArithmeticNeq
-	case "&&":
-		outRes.Payload = query.ArithmeticAnd
-	case "||":
-		outRes.Payload = query.ArithmeticOr
-	case ">":
-		outRes.Payload = query.ArithmeticGt
-	case "<":
-		outRes.Payload = query.ArithmeticLt
-	case ">=":
-		outRes.Payload = query.ArithmeticGte
-	case "<=":
-		outRes.Payload = query.ArithmeticLte
-	case "|":
-		outRes.Payload = query.ArithmeticPipe
-	default:
-		return Fail[query.ArithmeticOperator](
-			NewFatalError(input, fmt.Errorf("operator not recognized: %v", res.Payload)),
-			input,
-		)
+func parseArithmeticOperand(fnParser Func[query.Function], input []rune) (query.Function, []rune, *Error) {
+	negated := false
+	rem := input
+	if len(rem) > 0 && rem[0] == '-' {
+		negated = true
+		rem = discardWhitespaceNewlineComments(rem[1:])
 	}
-	return outRes
+	res := fnParser(rem)
+	if res.Err != nil {
+		return nil, input, res.Err
+	}
+	fn := res.Payload
+	if negated {
+		var err error
+		if fn, err = query.NewArithmeticExpression(
+			[]query.Function{
+				query.NewLiteralFunction("", int64(0)),
+				fn,
+			},
+			[]query.ArithmeticOperator{
+				query.ArithmeticSub,
+			},
+		); err != nil {
+			return nil, input, NewFatalError(input, err)
+		}
+	}
+	return fn, res.Remaining, nil
 }
 
 func arithmeticParser(fnParser Func[query.Function]) Func[query.Function] {
-	p := Delimited(
-		Sequence(
-			FuncAsAny(Optional(JoinStringPayloads(Sequence(charMinus, DiscardedWhitespaceNewlineComments)))),
-			FuncAsAny(fnParser),
-		),
-		TakeOnly(1, Sequence(
-			ZeroedFuncAs[string, query.ArithmeticOperator](DiscardAll(SpacesAndTabs)),
-			arithmeticOpParser,
-			ZeroedFuncAs[string, query.ArithmeticOperator](DiscardedWhitespaceNewlineComments),
-		)),
-	)
-
 	return func(input []rune) Result[query.Function] {
-		var fns []query.Function
-
-		res := p(input)
-		if res.Err != nil {
-			return Fail[query.Function](res.Err, input)
+		firstFn, rem, pErr := parseArithmeticOperand(fnParser, input)
+		if pErr != nil {
+			return Fail[query.Function](pErr, input)
 		}
 
-		delimRes := res.Payload
-		for _, primaryRes := range delimRes.Primary {
-			fn := primaryRes[1].(query.Function)
-			if mStr, _ := primaryRes[0].(string); mStr == "-" {
-				var err error
-				if fn, err = query.NewArithmeticExpression(
-					[]query.Function{
-						query.NewLiteralFunction("", int64(0)),
-						fn,
-					},
-					[]query.ArithmeticOperator{
-						query.ArithmeticSub,
-					},
-				); err != nil {
-					return Fail[query.Function](NewFatalError(input, err), input)
-				}
+		afterSpaces := discardSpacesAndTabs(rem)
+		op, afterOp, ok := parseArithmeticOp(afterSpaces)
+		if !ok {
+			return Success(firstFn, rem)
+		}
+
+		fns := make([]query.Function, 1, 4)
+		fns[0] = firstFn
+		ops := make([]query.ArithmeticOperator, 0, 3)
+
+		for {
+			ops = append(ops, op)
+			nextIn := discardWhitespaceNewlineComments(afterOp)
+			nextFn, nextRem, nextErr := parseArithmeticOperand(fnParser, nextIn)
+			if nextErr != nil {
+				return Fail[query.Function](nextErr, input)
 			}
-			fns = append(fns, fn)
+			fns = append(fns, nextFn)
+			rem = nextRem
+
+			afterSpaces = discardSpacesAndTabs(rem)
+			op, afterOp, ok = parseArithmeticOp(afterSpaces)
+			if !ok {
+				break
+			}
 		}
 
-		fn, err := query.NewArithmeticExpression(fns, delimRes.Delimiter)
+		fn, err := query.NewArithmeticExpression(fns, ops)
 		if err != nil {
 			return Fail[query.Function](NewFatalError(input, err), input)
 		}
-		return Success(fn, res.Remaining)
+		return Success(fn, rem)
 	}
 }

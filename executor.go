@@ -14,7 +14,7 @@ import (
 // Executor stores a parsed Bloblang mapping and provides APIs for executing it.
 type Executor struct {
 	exec              *mapping.Executor
-	emptyQueryMessage message.Batch
+	emptyQueryMessage query.MessageBatch
 }
 
 func newExecutor(exec *mapping.Executor) *Executor {
@@ -23,6 +23,8 @@ func newExecutor(exec *mapping.Executor) *Executor {
 		emptyQueryMessage: message.QuickBatch(nil),
 	}
 }
+
+var emptyVars = map[string]any{}
 
 // ErrRootDeleted is returned by a Bloblang query when the mapping results in
 // the root being deleted. It might be considered correct to do this in
@@ -38,9 +40,13 @@ var ErrRootDeleted = errors.New("root was deleted")
 // ErrRootDeleted is returned, which can be used as a signal to filter rather
 // than fail the mapping.
 func (e *Executor) Query(val any) (any, error) {
+	vars := emptyVars
+	if e.exec.HasVars() {
+		vars = map[string]any{}
+	}
 	res, err := e.exec.Exec(query.FunctionContext{
 		Maps:     e.exec.Maps(),
-		Vars:     map[string]any{},
+		Vars:     vars,
 		Index:    0,
 		MsgBatch: e.emptyQueryMessage,
 	}.WithValue(val))
@@ -64,7 +70,10 @@ func (e *Executor) Query(val any) (any, error) {
 // ErrRootDeleted is returned, which can be used as a signal to filter rather
 // than fail the mapping.
 func (e *Executor) Overlay(val any, onto *any) error {
-	vars := map[string]any{}
+	vars := emptyVars
+	if e.exec.HasVars() {
+		vars = map[string]any{}
+	}
 
 	if err := e.exec.ExecOnto(query.FunctionContext{
 		Maps:     e.exec.Maps(),

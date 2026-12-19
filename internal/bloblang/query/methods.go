@@ -39,6 +39,8 @@ root.foo = null.apply("create_foo")`,
 	applyMethod,
 )
 
+var emptyVars = map[string]any{}
+
 func applyMethod(target Function, args *ParsedParams) (Function, error) {
 	targetMap, err := args.FieldString("mapping")
 	if err != nil {
@@ -61,7 +63,11 @@ func applyMethod(target Function, args *ParsedParams) (Function, error) {
 		}
 
 		// ISOLATED VARIABLES
-		ctx.Vars = map[string]any{}
+		if hv, ok := m.(interface{ HasVars() bool }); ok && !hv.HasVars() {
+			ctx.Vars = emptyVars
+		} else {
+			ctx.Vars = map[string]any{}
+		}
 		return m.Exec(ctx)
 	}, func(ctx TargetsContext) (TargetsContext, []TargetPath) {
 		mapFn, ok := ctx.Maps[targetMap]
@@ -282,7 +288,13 @@ func (g *getMethod) Exec(ctx FunctionContext) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return gabs.Wrap(v).S(g.path...).Data(), nil
+	if len(g.path) == 1 {
+		if m, ok := v.(map[string]any); ok {
+			return m[g.path[0]], nil
+		}
+	}
+	val, _ := gabs.SearchRaw(v, g.path...)
+	return val, nil
 }
 
 func (g *getMethod) QueryTargets(ctx TargetsContext) (TargetsContext, []TargetPath) {

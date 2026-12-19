@@ -55,10 +55,16 @@ type FunctionContext struct {
 	NewMeta  MetaMsg
 	NewValue *any
 
-	valueFn    func() *any
-	value      *any
-	nextValue  *any
-	namedValue *namedContextValue
+	valueFn      func() *any
+	value        any
+	hasValue     bool
+	nextValue    any
+	hasNextValue bool
+
+	namedName     string
+	namedVal      any
+	hasNamed      bool
+	namedOverflow *namedContextValue
 
 	// Used to track how many maps we've entered.
 	stackCount int
@@ -79,20 +85,29 @@ func (ctx FunctionContext) IncrStackCount() (FunctionContext, int) { //nolint: g
 
 // NamedValue returns the value of a named context if it exists.
 func (ctx FunctionContext) NamedValue(name string) (any, bool) {
-	current := ctx.namedValue
+	current := ctx.namedOverflow
 	for current != nil {
 		if current.name == name {
 			return current.value, true
 		}
 		current = current.next
 	}
+	if ctx.hasNamed && ctx.namedName == name {
+		return ctx.namedVal, true
+	}
 	return nil, false
 }
 
 // WithNamedValue returns a FunctionContext with a named value.
 func (ctx FunctionContext) WithNamedValue(name string, value any) FunctionContext {
-	previous := ctx.namedValue
-	ctx.namedValue = &namedContextValue{
+	if !ctx.hasNamed {
+		ctx.namedName = name
+		ctx.namedVal = value
+		ctx.hasNamed = true
+		return ctx
+	}
+	previous := ctx.namedOverflow
+	ctx.namedOverflow = &namedContextValue{
 		name:  name,
 		value: value,
 		next:  previous,
@@ -100,11 +115,27 @@ func (ctx FunctionContext) WithNamedValue(name string, value any) FunctionContex
 	return ctx
 }
 
+// ValueRaw returns the lazily evaluated context value and whether one exists,
+// without allocating a pointer wrapper.
+func (ctx FunctionContext) ValueRaw() (any, bool) {
+	if ctx.hasValue {
+		return ctx.value, true
+	}
+	if ctx.valueFn == nil {
+		return nil, false
+	}
+	if v := ctx.valueFn(); v != nil {
+		return *v, true
+	}
+	return nil, false
+}
+
 // Value returns a lazily evaluated context value. A context value is not always
 // available and can therefore be nil.
 func (ctx FunctionContext) Value() *any {
-	if ctx.value != nil {
-		return ctx.value
+	if ctx.hasValue {
+		v := ctx.value
+		return &v
 	}
 	if ctx.valueFn == nil {
 		return nil
@@ -121,8 +152,28 @@ func (ctx FunctionContext) WithValueFunc(fn func() *any) FunctionContext {
 // WithValue returns a function context with a new value.
 func (ctx FunctionContext) WithValue(value any) FunctionContext {
 	ctx.nextValue = ctx.value
-	ctx.value = &value
+	ctx.hasNextValue = ctx.hasValue
+	ctx.value = value
+	ctx.hasValue = true
 	return ctx
+}
+
+// PopValueRaw returns the current default value (and whether one exists) and a
+// function context with the top value removed from the context stack.
+func (ctx FunctionContext) PopValueRaw() (any, bool, FunctionContext) {
+	retValue, ok := ctx.ValueRaw()
+
+	if ctx.hasNextValue {
+		ctx.value = ctx.nextValue
+		ctx.hasValue = true
+		ctx.nextValue = nil
+		ctx.hasNextValue = false
+	} else {
+		ctx.value = nil
+		ctx.hasValue = false
+	}
+
+	return retValue, ok, ctx
 }
 
 // PopValue returns the current default value, and a function context with the
@@ -133,11 +184,14 @@ func (ctx FunctionContext) WithValue(value any) FunctionContext {
 func (ctx FunctionContext) PopValue() (*any, FunctionContext) {
 	retValue := ctx.Value()
 
-	if ctx.nextValue != nil {
+	if ctx.hasNextValue {
 		ctx.value = ctx.nextValue
+		ctx.hasValue = true
 		ctx.nextValue = nil
+		ctx.hasNextValue = false
 	} else {
 		ctx.value = nil
+		ctx.hasValue = false
 	}
 
 	return retValue, ctx

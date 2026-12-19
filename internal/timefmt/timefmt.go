@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -33,11 +34,78 @@ func Format(t time.Time, format string) string {
 	return b.String()
 }
 
+func writeFormattedStr(b *strings.Builder, s string, pad byte, width int, upper, swapCase bool, defaultPad byte, defaultWidth int) {
+	if upper {
+		s = strings.ToUpper(s)
+	} else if swapCase {
+		s = swapASCII(s)
+	}
+	w := max(width, defaultWidth)
+	p := pad
+	if p == 0 {
+		p = defaultPad
+	}
+	if p == '-' || len(s) >= w {
+		b.WriteString(s)
+		return
+	}
+	fill := byte('0')
+	if p == '_' || p == ' ' {
+		fill = ' '
+	}
+	// Preserve leading sign before zero-padding
+	if fill == '0' && len(s) > 0 && (s[0] == '-' || s[0] == '+') {
+		b.WriteByte(s[0])
+		s = s[1:]
+		w--
+	}
+	for k := len(s); k < w; k++ {
+		b.WriteByte(fill)
+	}
+	b.WriteString(s)
+}
+
+func writeFormattedBytes(b *strings.Builder, s []byte, pad byte, width int, defaultPad byte, defaultWidth int) {
+	w := max(width, defaultWidth)
+	p := pad
+	if p == 0 {
+		p = defaultPad
+	}
+	if p == '-' || len(s) >= w {
+		b.Write(s)
+		return
+	}
+	fill := byte('0')
+	if p == '_' || p == ' ' {
+		fill = ' '
+	}
+	// Preserve leading sign before zero-padding
+	if fill == '0' && len(s) > 0 && (s[0] == '-' || s[0] == '+') {
+		b.WriteByte(s[0])
+		s = s[1:]
+		w--
+	}
+	for k := len(s); k < w; k++ {
+		b.WriteByte(fill)
+	}
+	b.Write(s)
+}
+
+func writeFormattedInt(b *strings.Builder, val int64, pad byte, width int, defaultPad byte, defaultWidth int) {
+	var buf [24]byte
+	s := strconv.AppendInt(buf[:0], val, 10)
+	writeFormattedBytes(b, s, pad, width, defaultPad, defaultWidth)
+}
+
 func formatInto(b *strings.Builder, t time.Time, format string) {
 	for i := 0; i < len(format); {
 		if format[i] != '%' {
-			b.WriteByte(format[i])
+			litStart := i
 			i++
+			for i < len(format) && format[i] != '%' {
+				i++
+			}
+			b.WriteString(format[litStart:i])
 			continue
 		}
 		if i+1 >= len(format) {
@@ -100,37 +168,6 @@ func formatInto(b *strings.Builder, t time.Time, format string) {
 			continue
 		}
 
-		writeFormatted := func(s string, defaultPad byte, defaultWidth int) {
-			if upper {
-				s = strings.ToUpper(s)
-			} else if swapCase {
-				s = swapASCII(s)
-			}
-			w := max(width, defaultWidth)
-			p := pad
-			if p == 0 {
-				p = defaultPad
-			}
-			if p == '-' || len(s) >= w {
-				b.WriteString(s)
-				return
-			}
-			fill := byte('0')
-			if p == '_' || p == ' ' {
-				fill = ' '
-			}
-			// Preserve leading sign before zero-padding
-			if fill == '0' && len(s) > 0 && (s[0] == '-' || s[0] == '+') {
-				b.WriteByte(s[0])
-				s = s[1:]
-				w--
-			}
-			for k := len(s); k < w; k++ {
-				b.WriteByte(fill)
-			}
-			b.WriteString(s)
-		}
-
 		switch spec {
 		case '%':
 			b.WriteByte('%')
@@ -139,114 +176,116 @@ func formatInto(b *strings.Builder, t time.Time, format string) {
 		case 't':
 			b.WriteByte('\t')
 		case 'Y':
-			writeFormatted(strconv.Itoa(t.Year()), '0', 4)
+			writeFormattedInt(b, int64(t.Year()), pad, width, '0', 4)
 		case 'y':
 			yr := t.Year() % 100
 			if yr < 0 {
 				yr = -yr
 			}
-			writeFormatted(strconv.Itoa(yr), '0', 2)
+			writeFormattedInt(b, int64(yr), pad, width, '0', 2)
 		case 'C':
 			c := t.Year() / 100
 			if t.Year() < 0 && c == 0 {
-				writeFormatted("-0", '0', 2)
+				writeFormattedStr(b, "-0", pad, width, false, false, '0', 2)
 			} else {
-				writeFormatted(strconv.Itoa(c), '0', 2)
+				writeFormattedInt(b, int64(c), pad, width, '0', 2)
 			}
 		case 'G':
 			isoYear, _ := t.ISOWeek()
-			writeFormatted(strconv.Itoa(isoYear), '0', 4)
+			writeFormattedInt(b, int64(isoYear), pad, width, '0', 4)
 		case 'g':
 			isoYear, _ := t.ISOWeek()
 			yr := isoYear % 100
 			if yr < 0 {
 				yr = -yr
 			}
-			writeFormatted(strconv.Itoa(yr), '0', 2)
+			writeFormattedInt(b, int64(yr), pad, width, '0', 2)
 		case 'm':
-			writeFormatted(strconv.Itoa(int(t.Month())), '0', 2)
+			writeFormattedInt(b, int64(t.Month()), pad, width, '0', 2)
 		case 'b', 'h':
-			writeFormatted(shortMonths[t.Month()-1], ' ', 0)
+			writeFormattedStr(b, shortMonths[t.Month()-1], pad, width, upper, swapCase, ' ', 0)
 		case 'B':
-			writeFormatted(longMonths[t.Month()-1], ' ', 0)
+			writeFormattedStr(b, longMonths[t.Month()-1], pad, width, upper, swapCase, ' ', 0)
 		case 'd':
-			writeFormatted(strconv.Itoa(t.Day()), '0', 2)
+			writeFormattedInt(b, int64(t.Day()), pad, width, '0', 2)
 		case 'e':
-			writeFormatted(strconv.Itoa(t.Day()), '_', 2)
+			writeFormattedInt(b, int64(t.Day()), pad, width, '_', 2)
 		case 'j':
-			writeFormatted(strconv.Itoa(t.YearDay()), '0', 3)
+			writeFormattedInt(b, int64(t.YearDay()), pad, width, '0', 3)
 		case 'H':
-			writeFormatted(strconv.Itoa(t.Hour()), '0', 2)
+			writeFormattedInt(b, int64(t.Hour()), pad, width, '0', 2)
 		case 'k':
-			writeFormatted(strconv.Itoa(t.Hour()), '_', 2)
+			writeFormattedInt(b, int64(t.Hour()), pad, width, '_', 2)
 		case 'I':
 			hr := t.Hour() % 12
 			if hr == 0 {
 				hr = 12
 			}
-			writeFormatted(strconv.Itoa(hr), '0', 2)
+			writeFormattedInt(b, int64(hr), pad, width, '0', 2)
 		case 'l':
 			hr := t.Hour() % 12
 			if hr == 0 {
 				hr = 12
 			}
-			writeFormatted(strconv.Itoa(hr), '_', 2)
+			writeFormattedInt(b, int64(hr), pad, width, '_', 2)
 		case 'M':
-			writeFormatted(strconv.Itoa(t.Minute()), '0', 2)
+			writeFormattedInt(b, int64(t.Minute()), pad, width, '0', 2)
 		case 'S':
-			writeFormatted(strconv.Itoa(t.Second()), '0', 2)
+			writeFormattedInt(b, int64(t.Second()), pad, width, '0', 2)
 		case 'f':
-			writeFormatted(strconv.Itoa(t.Nanosecond()/1000), '0', 6)
+			writeFormattedInt(b, int64(t.Nanosecond()/1000), pad, width, '0', 6)
 		case 'L':
-			writeFormatted(strconv.Itoa(t.Nanosecond()/1_000_000), '0', 3)
+			writeFormattedInt(b, int64(t.Nanosecond()/1_000_000), pad, width, '0', 3)
 		case 'N':
-			writeFormatted(strconv.Itoa(t.Nanosecond()), '0', 9)
+			writeFormattedInt(b, int64(t.Nanosecond()), pad, width, '0', 9)
 		case 'p':
 			s := "AM"
 			if t.Hour() >= 12 {
 				s = "PM"
 			}
-			writeFormatted(s, ' ', 0)
+			writeFormattedStr(b, s, pad, width, upper, swapCase, ' ', 0)
 		case 'P':
 			s := "am"
 			if t.Hour() >= 12 {
 				s = "pm"
 			}
-			writeFormatted(s, ' ', 0)
+			writeFormattedStr(b, s, pad, width, upper, swapCase, ' ', 0)
 		case 'a':
-			writeFormatted(shortWeekdays[t.Weekday()], ' ', 0)
+			writeFormattedStr(b, shortWeekdays[t.Weekday()], pad, width, upper, swapCase, ' ', 0)
 		case 'A':
-			writeFormatted(longWeekdays[t.Weekday()], ' ', 0)
+			writeFormattedStr(b, longWeekdays[t.Weekday()], pad, width, upper, swapCase, ' ', 0)
 		case 'w':
-			writeFormatted(strconv.Itoa(int(t.Weekday())), '0', 1)
+			writeFormattedInt(b, int64(t.Weekday()), pad, width, '0', 1)
 		case 'u':
 			wd := int(t.Weekday())
 			if wd == 0 {
 				wd = 7
 			}
-			writeFormatted(strconv.Itoa(wd), '0', 1)
+			writeFormattedInt(b, int64(wd), pad, width, '0', 1)
 		case 'U':
 			week := (t.YearDay() + 6 - int(t.Weekday())) / 7
-			writeFormatted(strconv.Itoa(week), '0', 2)
+			writeFormattedInt(b, int64(week), pad, width, '0', 2)
 		case 'W':
 			wd := (int(t.Weekday()) + 6) % 7 // Monday = 0
 			week := (t.YearDay() + 6 - wd) / 7
-			writeFormatted(strconv.Itoa(week), '0', 2)
+			writeFormattedInt(b, int64(week), pad, width, '0', 2)
 		case 'V':
 			_, isoWeek := t.ISOWeek()
-			writeFormatted(strconv.Itoa(isoWeek), '0', 2)
+			writeFormattedInt(b, int64(isoWeek), pad, width, '0', 2)
 		case 's':
-			writeFormatted(strconv.FormatInt(t.Unix(), 10), ' ', 0)
+			writeFormattedInt(b, t.Unix(), pad, width, ' ', 0)
 		case 'Z':
 			name, offset := t.Zone()
 			if name != "" {
-				writeFormatted(name, ' ', 0)
+				writeFormattedStr(b, name, pad, width, upper, swapCase, ' ', 0)
 			} else {
-				writeFormatted(formatOffset(offset, 0), '0', 0)
+				var obuf [12]byte
+				writeFormattedBytes(b, appendOffset(obuf[:0], offset, 0), pad, width, '0', 0)
 			}
 		case 'z':
 			_, offset := t.Zone()
-			b.WriteString(formatOffset(offset, colons))
+			var obuf [12]byte
+			b.Write(appendOffset(obuf[:0], offset, colons))
 		case 'c':
 			formatInto(b, t, "%a %b %e %H:%M:%S %Y")
 		case '+':
@@ -269,7 +308,14 @@ func formatInto(b *strings.Builder, t time.Time, format string) {
 	}
 }
 
-func formatOffset(offsetSecs, colons int) string {
+func appendTwoDigits(buf []byte, v int) []byte {
+	if v < 100 {
+		return append(buf, byte('0'+v/10), byte('0'+v%10))
+	}
+	return strconv.AppendInt(buf, int64(v), 10)
+}
+
+func appendOffset(buf []byte, offsetSecs, colons int) []byte {
 	sign := byte('+')
 	if offsetSecs < 0 {
 		sign = '-'
@@ -279,21 +325,31 @@ func formatOffset(offsetSecs, colons int) string {
 	mm := (offsetSecs % 3600) / 60
 	ss := offsetSecs % 60
 
+	buf = append(buf, sign)
+	buf = appendTwoDigits(buf, hh)
 	switch colons {
 	case 0:
-		return fmt.Sprintf("%c%02d%02d", sign, hh, mm)
+		return appendTwoDigits(buf, mm)
 	case 1:
-		return fmt.Sprintf("%c%02d:%02d", sign, hh, mm)
+		buf = append(buf, ':')
+		return appendTwoDigits(buf, mm)
 	case 2:
-		return fmt.Sprintf("%c%02d:%02d:%02d", sign, hh, mm, ss)
+		buf = append(buf, ':')
+		buf = appendTwoDigits(buf, mm)
+		buf = append(buf, ':')
+		return appendTwoDigits(buf, ss)
 	default:
 		if ss != 0 {
-			return fmt.Sprintf("%c%02d:%02d:%02d", sign, hh, mm, ss)
+			buf = append(buf, ':')
+			buf = appendTwoDigits(buf, mm)
+			buf = append(buf, ':')
+			return appendTwoDigits(buf, ss)
 		}
 		if mm != 0 {
-			return fmt.Sprintf("%c%02d:%02d", sign, hh, mm)
+			buf = append(buf, ':')
+			return appendTwoDigits(buf, mm)
 		}
-		return fmt.Sprintf("%c%02d", sign, hh)
+		return buf
 	}
 }
 
@@ -766,21 +822,20 @@ func (st *parseState) readSignedInt64() (int64, error) {
 func (st *parseState) readFraction(maxDigits int) (int, error) {
 	start := st.pos
 	end := min(st.pos+maxDigits, len(st.source))
+	val := 0
 	for st.pos < end && st.source[st.pos] >= '0' && st.source[st.pos] <= '9' {
+		val = val*10 + int(st.source[st.pos]-'0')
 		st.pos++
 	}
-	if st.pos == start {
+	n := st.pos - start
+	if n == 0 {
 		return 0, st.errf("expected fractional digits")
 	}
-	digits := st.source[start:st.pos]
-	if len(digits) < 9 {
-		digits += strings.Repeat("0", 9-len(digits))
+	for n < 9 {
+		val *= 10
+		n++
 	}
-	v, err := strconv.Atoi(digits[:9])
-	if err != nil {
-		return 0, st.errf("invalid fractional digits: %v", err)
-	}
-	return v, nil
+	return val, nil
 }
 
 func (st *parseState) readName(names []string) (int, error) {
@@ -888,12 +943,31 @@ func (st *parseState) readZoneName() error {
 	return nil
 }
 
+var (
+	unnamedFixedZonesOnce sync.Once
+	unnamedFixedZones     [53]*time.Location // -12:00 to +14:00 in 30-minute steps
+)
+
+func unnamedFixedZone(offsetSec int) *time.Location {
+	if offsetSec%1800 == 0 && offsetSec >= -12*3600 && offsetSec <= 14*3600 {
+		unnamedFixedZonesOnce.Do(func() {
+			for i := range unnamedFixedZones {
+				unnamedFixedZones[i] = time.FixedZone("", -12*3600+i*1800)
+			}
+		})
+		return unnamedFixedZones[(offsetSec+12*3600)/1800]
+	}
+	return time.FixedZone("", offsetSec)
+}
+
 func (st *parseState) buildTime() (time.Time, error) {
 	loc := time.UTC
 	switch {
 	case st.offsetSet:
 		if st.loc != nil && st.offsetSec == 0 && st.zoneName == "" {
 			loc = st.loc
+		} else if st.zoneName == "" {
+			loc = unnamedFixedZone(st.offsetSec)
 		} else {
 			loc = time.FixedZone(st.zoneName, st.offsetSec)
 		}

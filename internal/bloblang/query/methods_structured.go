@@ -16,6 +16,77 @@ import (
 	"github.com/gosolu/bloblang/internal/value"
 )
 
+// iterExec binds an element iteration FunctionContext once per collection loop,
+// unwrapping NamedContextFunction (x -> ...) so each element only updates a
+// single value field without copying FunctionContext or dispatching through
+// NamedContextFunction.Exec on every element.
+type iterExec struct {
+	fn        Function
+	ctx       FunctionContext
+	overflow  *namedContextValue
+	isNamed   bool
+	ignoreVal bool
+}
+
+func newIterExec(ctx FunctionContext, fn Function) iterExec {
+	if ncf, ok := fn.(*NamedContextFunction); ok {
+		itemCtx := ctx
+		itemCtx.nextValue = nil
+		itemCtx.hasNextValue = false
+		if ncf.name == "_" {
+			return iterExec{
+				fn:        ncf.fn,
+				ctx:       itemCtx,
+				isNamed:   true,
+				ignoreVal: true,
+			}
+		}
+		if !itemCtx.hasNamed {
+			itemCtx.hasNamed = true
+			itemCtx.namedName = ncf.name
+			return iterExec{
+				fn:      ncf.fn,
+				ctx:     itemCtx,
+				isNamed: true,
+			}
+		}
+		node := &namedContextValue{
+			name: ncf.name,
+			next: itemCtx.namedOverflow,
+		}
+		itemCtx.namedOverflow = node
+		return iterExec{
+			fn:       ncf.fn,
+			ctx:      itemCtx,
+			overflow: node,
+			isNamed:  true,
+		}
+	}
+	itemCtx := ctx
+	itemCtx.nextValue = ctx.value
+	itemCtx.hasNextValue = ctx.hasValue
+	itemCtx.hasValue = true
+	return iterExec{
+		fn:  fn,
+		ctx: itemCtx,
+	}
+}
+
+func (it *iterExec) exec(v any) (any, error) {
+	if it.isNamed {
+		if !it.ignoreVal {
+			if it.overflow != nil {
+				it.overflow.value = v
+			} else {
+				it.ctx.namedVal = v
+			}
+		}
+	} else {
+		it.ctx.value = v
+	}
+	return it.fn.Exec(it.ctx)
+}
+
 var _ = registerSimpleMethod(
 	NewMethodSpec(
 		"all",
@@ -51,8 +122,9 @@ var _ = registerSimpleMethod(
 			if len(arr) == 0 {
 				return false, nil
 			}
+			it := newIterExec(ctx, queryFn)
 			for i, v := range arr {
-				res, err := queryFn.Exec(ctx.WithValue(v))
+				res, err := it.exec(v)
 				if err != nil {
 					return nil, fmt.Errorf("element %v: %w", i, err)
 				}
@@ -106,8 +178,9 @@ var _ = registerSimpleMethod(
 				return false, nil
 			}
 
+			it := newIterExec(ctx, queryFn)
 			for i, v := range arr {
-				res, err := queryFn.Exec(ctx.WithValue(v))
+				res, err := it.exec(v)
 				if err != nil {
 					return nil, fmt.Errorf("element %v: %w", i, err)
 				}
@@ -326,7 +399,8 @@ var _ = registerSimpleMethod(
 		}
 		path := gabs.DotPathToSlice(pathStr)
 		return func(v any, ctx FunctionContext) (any, error) {
-			return gabs.Wrap(v).Exists(path...), nil
+			_, ok := gabs.SearchRaw(v, path...)
+			return ok, nil
 		}, nil
 	},
 )
@@ -366,29 +440,27 @@ When exploding an object, the output keys match the nested object's keys, with v
 				return nil, value.NewTypeError(v, value.TObject)
 			}
 
-			target := gabs.Wrap(v).Search(path...)
+			targetVal, _ := gabs.SearchRaw(v, path...)
 			copyFrom := mapWithout(rootMap, [][]string{path})
 
-			switch t := target.Data().(type) {
+			switch t := targetVal.(type) {
 			case []any:
 				result := make([]any, len(t))
 				for i, ele := range t {
-					gExploded := gabs.Wrap(value.IClone(copyFrom))
-					_, _ = gExploded.Set(ele, path...)
-					result[i] = gExploded.Data()
+					exploded, _ := gabs.SetRaw(value.IClone(copyFrom), ele, path...)
+					result[i] = exploded
 				}
 				return result, nil
 			case map[string]any:
 				result := make(map[string]any, len(t))
 				for key, ele := range t {
-					gExploded := gabs.Wrap(value.IClone(copyFrom))
-					_, _ = gExploded.Set(ele, path...)
-					result[key] = gExploded.Data()
+					exploded, _ := gabs.SetRaw(value.IClone(copyFrom), ele, path...)
+					result[key] = exploded
 				}
 				return result, nil
 			}
 
-			return nil, fmt.Errorf("expected array or object value at path '%v', found: %v", pathRaw, value.ITypeOf(target.Data()))
+			return nil, fmt.Errorf("expected array or object value at path '%v', found: %v", pathRaw, value.ITypeOf(targetVal))
 		}, nil
 	},
 )
@@ -424,8 +496,9 @@ When filtering objects, the query receives a context with `+"`key`"+` and `+"`va
 			switch t := res.(type) {
 			case []any:
 				newSlice := make([]any, 0, len(t))
+				it := newIterExec(ctx, mapFn)
 				for _, v := range t {
-					f, err := mapFn.Exec(ctx.WithValue(v))
+					f, err := it.exec(v)
 					if err != nil {
 						return nil, err
 					}
@@ -436,12 +509,13 @@ When filtering objects, the query receives a context with `+"`key`"+` and `+"`va
 				resValue = newSlice
 			case map[string]any:
 				newMap := make(map[string]any, len(t))
+				it := newIterExec(ctx, mapFn)
 				for k, v := range t {
 					var ctxMap any = map[string]any{
 						"key":   k,
 						"value": v,
 					}
-					f, err := mapFn.Exec(ctx.WithValue(ctxMap))
+					f, err := it.exec(ctxMap)
 					if err != nil {
 						return nil, err
 					}
@@ -573,8 +647,9 @@ var _ = registerSimpleMethod(
 				return nil, value.NewTypeError(v, value.TArray)
 			}
 
+			it := newIterExec(ctx, queryFn)
 			for i, elem := range array {
-				iIsMatch, err := queryFn.Exec(ctx.WithValue(elem))
+				iIsMatch, err := it.exec(elem)
 				if err != nil {
 					return nil, fmt.Errorf("query returned an error for index %v: %w", i, err)
 				}
@@ -623,8 +698,9 @@ var _ = registerSimpleMethod(
 			}
 
 			output := []any{}
+			it := newIterExec(ctx, queryFn)
 			for i, elem := range array {
-				iIsMatch, err := queryFn.Exec(ctx.WithValue(elem))
+				iIsMatch, err := it.exec(elem)
 				if err != nil {
 					return nil, fmt.Errorf("query returned an error for index %v: %w", i, err)
 				}
@@ -723,11 +799,12 @@ var _ = registerSimpleMethod(
 			}
 
 			tally := value.IClone(foldTallyStart)
+			it := newIterExec(ctx, foldFn)
 			for _, v := range resArray {
-				newV, mapErr := foldFn.Exec(ctx.WithValue(map[string]any{
+				newV, mapErr := it.exec(map[string]any{
 					"tally": tally,
 					"value": v,
-				}))
+				})
 				if mapErr != nil {
 					return nil, mapErr
 				}
@@ -996,8 +1073,9 @@ Transforms each object value using a query. The query receives an object with 'k
 			switch t := res.(type) {
 			case []any:
 				newSlice := make([]any, 0, len(t))
+				it := newIterExec(ctx, mapFn)
 				for i, v := range t {
-					newV, mapErr := mapFn.Exec(ctx.WithValue(v))
+					newV, mapErr := it.exec(v)
 					if mapErr != nil {
 						return nil, fmt.Errorf("failed to process element %v: %w", i, ErrFrom(mapErr, mapFn))
 					}
@@ -1012,12 +1090,13 @@ Transforms each object value using a query. The query receives an object with 'k
 				resValue = newSlice
 			case map[string]any:
 				newMap := make(map[string]any, len(t))
+				it := newIterExec(ctx, mapFn)
 				for k, v := range t {
 					var ctxMap any = map[string]any{
 						"key":   k,
 						"value": v,
 					}
-					newV, mapErr := mapFn.Exec(ctx.WithValue(ctxMap))
+					newV, mapErr := it.exec(ctxMap)
 					if mapErr != nil {
 						return nil, fmt.Errorf("failed to process element %v: %w", k, ErrFrom(mapErr, mapFn))
 					}
@@ -1071,9 +1150,9 @@ var _ = registerSimpleMethod(
 			}
 
 			newMap := make(map[string]any, len(obj))
+			it := newIterExec(ctx, mapFn)
 			for k, v := range obj {
-				var ctxVal any = k
-				newKey, mapErr := mapFn.Exec(ctx.WithValue(ctxVal))
+				newKey, mapErr := it.exec(k)
 				if mapErr != nil {
 					return nil, mapErr
 				}
@@ -1096,7 +1175,7 @@ var _ = registerSimpleMethod(
 
 //------------------------------------------------------------------------------
 
-var _ = registerMethod(
+var _ = registerDynamicMethod(
 	NewMethodSpec(
 		"merge", "Combines two objects or arrays. When merging objects, conflicting keys create arrays containing both values. Arrays are concatenated. For key override behavior instead, use the assign method.",
 	).InCategory(
@@ -1120,38 +1199,47 @@ func mergeMethod(target Function, args *ParsedParams) (Function, error) {
 	if err != nil {
 		return nil, err
 	}
+	withFn, isDynamic := mergeFromSource.(Function)
+	targets := target.QueryTargets
+	if isDynamic {
+		targets = aggregateTargetPaths(withFn)
+	}
 	return ClosureFunction("method merge", func(ctx FunctionContext) (any, error) {
+		var mergeFromVal any
+		if isDynamic {
+			var dynErr error
+			mergeFromVal, dynErr = withFn.Exec(ctx)
+			if dynErr != nil {
+				return nil, fmt.Errorf("method 'merge': failed to extract input arg 'with': %w", dynErr)
+			}
+		} else {
+			mergeFromVal = mergeFromSource
+		}
+
 		mergeInto, err := target.Exec(ctx)
 		if err != nil {
 			return nil, err
 		}
 
-		mergeFrom := value.IClone(mergeFromSource)
+		if intoMap, isObject := mergeInto.(map[string]any); isObject {
+			return gabs.MergeObjects(intoMap, mergeFromVal, nil), nil
+		}
+
 		if root, isArray := mergeInto.([]any); isArray {
+			mergeFrom := value.IClone(mergeFromVal)
 			if rhs, isAlsoArray := mergeFrom.([]any); isAlsoArray {
 				return append(root, rhs...), nil
 			}
 			return append(root, mergeFrom), nil
 		}
 
-		if _, isObject := mergeInto.(map[string]any); !isObject {
-			return nil, value.NewTypeErrorFrom(target.Annotation(), mergeInto, value.TObject, value.TArray)
-		}
-
-		root := gabs.New()
-		if err = root.Merge(gabs.Wrap(mergeInto)); err == nil {
-			err = root.Merge(gabs.Wrap(mergeFrom))
-		}
-		if err != nil {
-			return nil, err
-		}
-		return root.Data(), nil
-	}, target.QueryTargets), nil
+		return nil, value.NewTypeErrorFrom(target.Annotation(), mergeInto, value.TObject, value.TArray)
+	}, targets), nil
 }
 
 //------------------------------------------------------------------------------
 
-var _ = registerMethod(
+var _ = registerDynamicMethod(
 	NewMethodSpec(
 		"assign", "Merges two objects or arrays with override behavior. For objects, source values replace destination values on key conflicts. Arrays are concatenated. To preserve both values on conflict, use the merge method instead.",
 	).InCategory(
@@ -1175,33 +1263,42 @@ func assignMethod(target Function, args *ParsedParams) (Function, error) {
 	if err != nil {
 		return nil, err
 	}
+	withFn, isDynamic := assignFromSource.(Function)
+	targets := target.QueryTargets
+	if isDynamic {
+		targets = aggregateTargetPaths(withFn)
+	}
 	return ClosureFunction("method assign", func(ctx FunctionContext) (any, error) {
+		var assignFromVal any
+		if isDynamic {
+			var dynErr error
+			assignFromVal, dynErr = withFn.Exec(ctx)
+			if dynErr != nil {
+				return nil, fmt.Errorf("method 'assign': failed to extract input arg 'with': %w", dynErr)
+			}
+		} else {
+			assignFromVal = assignFromSource
+		}
+
 		assignInto, err := target.Exec(ctx)
 		if err != nil {
 			return nil, err
 		}
 
-		assignFrom := value.IClone(assignFromSource)
+		if intoMap, isObject := assignInto.(map[string]any); isObject {
+			return gabs.MergeObjects(intoMap, assignFromVal, assigner), nil
+		}
+
 		if root, isArray := assignInto.([]any); isArray {
+			assignFrom := value.IClone(assignFromVal)
 			if rhs, isAlsoArray := assignFrom.([]any); isAlsoArray {
 				return append(root, rhs...), nil
 			}
 			return append(root, assignFrom), nil
 		}
 
-		if _, isObject := assignInto.(map[string]any); !isObject {
-			return nil, value.NewTypeErrorFrom(target.Annotation(), assignInto, value.TObject, value.TArray)
-		}
-
-		root := gabs.New()
-		if err = root.MergeFn(gabs.Wrap(assignInto), assigner); err == nil {
-			err = root.MergeFn(gabs.Wrap(assignFrom), assigner)
-		}
-		if err != nil {
-			return nil, err
-		}
-		return root.Data(), nil
-	}, target.QueryTargets), nil
+		return nil, value.NewTypeErrorFrom(target.Annotation(), assignInto, value.TObject, value.TArray)
+	}, targets), nil
 }
 
 func assigner(destination, source any) any {
@@ -1394,17 +1491,7 @@ func sortByMethod(target Function, args *ParsedParams) (Function, error) {
 		return nil, err
 	}
 
-	compareFn := func(ctx FunctionContext, values []any, i, j int) (bool, error) {
-		var leftValue, rightValue any
-		var err error
-
-		if leftValue, err = mapFn.Exec(ctx.WithValue(values[i])); err != nil {
-			return false, err
-		}
-		if rightValue, err = mapFn.Exec(ctx.WithValue(values[j])); err != nil {
-			return false, err
-		}
-
+	compareKeys := func(leftValue, rightValue any, i, j int) (bool, error) {
 		switch leftValue.(type) {
 		case float64, int, int64, uint64, json.Number:
 			lhs, err := value.IGetNumber(leftValue)
@@ -1435,24 +1522,108 @@ func sortByMethod(target Function, args *ParsedParams) (Function, error) {
 		if err != nil {
 			return nil, err
 		}
-		if m, ok := v.([]any); ok {
-			values := make([]any, 0, len(m))
-			values = append(values, m...)
+		m, ok := v.([]any)
+		if !ok {
+			return nil, value.NewTypeErrorFrom(target.Annotation(), v, value.TArray)
+		}
 
-			sort.Slice(values, func(i, j int) bool {
-				if err == nil {
-					var b bool
-					b, err = compareFn(ctx, values, i, j)
-					return b
+		values := make([]any, len(m))
+		copy(values, m)
+		if len(values) <= 1 {
+			return values, nil
+		}
+
+		keys := make([]any, len(values))
+		allNums := true
+		allStrs := true
+		it := newIterExec(ctx, mapFn)
+		for i, elem := range values {
+			k, kErr := it.exec(elem)
+			if kErr != nil {
+				return nil, kErr
+			}
+			keys[i] = k
+			switch k.(type) {
+			case float64, int64, int, uint64:
+				allStrs = false
+			case string:
+				allNums = false
+			default:
+				allNums = false
+				allStrs = false
+			}
+		}
+
+		if allNums {
+			type numEntry struct {
+				val any
+				key float64
+			}
+			entries := make([]numEntry, len(values))
+			for i, elem := range values {
+				var f float64
+				switch k := keys[i].(type) {
+				case float64:
+					f = k
+				case int64:
+					f = float64(k)
+				case int:
+					f = float64(k)
+				case uint64:
+					f = float64(k)
 				}
-				return false
+				entries[i] = numEntry{val: elem, key: f}
+			}
+			sort.Slice(entries, func(i, j int) bool {
+				return entries[i].key < entries[j].key
 			})
-			if err != nil {
-				return nil, err
+			for i, e := range entries {
+				values[i] = e.val
 			}
 			return values, nil
 		}
-		return nil, value.NewTypeErrorFrom(target.Annotation(), v, value.TArray)
+
+		if allStrs {
+			type strEntry struct {
+				val any
+				key string
+			}
+			entries := make([]strEntry, len(values))
+			for i, elem := range values {
+				entries[i] = strEntry{val: elem, key: keys[i].(string)}
+			}
+			sort.Slice(entries, func(i, j int) bool {
+				return entries[i].key < entries[j].key
+			})
+			for i, e := range entries {
+				values[i] = e.val
+			}
+			return values, nil
+		}
+
+		type anyEntry struct {
+			val any
+			key any
+		}
+		entries := make([]anyEntry, len(values))
+		for i, elem := range values {
+			entries[i] = anyEntry{val: elem, key: keys[i]}
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if err == nil {
+				var b bool
+				b, err = compareKeys(entries[i].key, entries[j].key, i, j)
+				return b
+			}
+			return false
+		})
+		if err != nil {
+			return nil, err
+		}
+		for i, e := range entries {
+			values[i] = e.val
+		}
+		return values, nil
 	}, aggregateTargetPaths(target, mapFn)), nil
 }
 

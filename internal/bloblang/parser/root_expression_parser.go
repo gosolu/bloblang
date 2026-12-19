@@ -8,75 +8,63 @@ import (
 )
 
 func rootLevelIfExpressionParser(pCtx Context) Func[mapping.Statement] {
+	return rootLevelIfExpressionParserWithQuery(pCtx, queryParser(pCtx))
+}
+
+func rootLevelIfExpressionParserWithQuery(pCtx Context, qParser Func[query.Function]) Func[mapping.Statement] {
+	var bodyStmtParser Func[mapping.Statement]
+	getBodyStmt := func(input []rune) Result[mapping.Statement] {
+		if bodyStmtParser == nil {
+			bodyStmtParser = mappingStatementWithQuery(pCtx, true, nil, qParser)
+		}
+		return bodyStmtParser(input)
+	}
+
+	blockParser := DelimitedPattern(
+		Sequence(
+			charSquigOpen,
+			DiscardedWhitespaceNewlineComments,
+		),
+		getBodyStmt,
+		Sequence(
+			Discard(SpacesAndTabs),
+			NewlineAllowComment,
+			DiscardedWhitespaceNewlineComments,
+		),
+		Sequence(
+			DiscardedWhitespaceNewlineComments,
+			charSquigClose,
+		),
+	)
+
+	ifParser := Sequence(
+		FuncAsAny(Expect(Term("if"), "assignment")),
+		FuncAsAny(SpacesAndTabs),
+		FuncAsAny(MustBe(qParser)),
+		FuncAsAny(DiscardedWhitespaceNewlineComments),
+		FuncAsAny(blockParser),
+	)
+
+	elseIfParser := Optional(Sequence(
+		FuncAsAny(DiscardedWhitespaceNewlineComments),
+		FuncAsAny(Term("else if")),
+		FuncAsAny(SpacesAndTabs),
+		FuncAsAny(MustBe(qParser)),
+		FuncAsAny(DiscardedWhitespaceNewlineComments),
+		FuncAsAny(blockParser),
+	))
+
+	elseParser := Optional(Sequence(
+		FuncAsAny(DiscardedWhitespaceNewlineComments),
+		FuncAsAny(Term("else")),
+		FuncAsAny(DiscardedWhitespaceNewlineComments),
+		FuncAsAny(blockParser),
+	))
+
 	return func(input []rune) Result[mapping.Statement] {
-		ifParser := Sequence(
-			FuncAsAny(Expect(Term("if"), "assignment")),
-			FuncAsAny(SpacesAndTabs),
-			FuncAsAny(MustBe(queryParser(pCtx))),
-			FuncAsAny(DiscardedWhitespaceNewlineComments),
-			FuncAsAny(DelimitedPattern(
-				Sequence(
-					charSquigOpen,
-					DiscardedWhitespaceNewlineComments,
-				),
-				mappingStatement(pCtx, true, nil),
-				Sequence(
-					Discard(SpacesAndTabs),
-					NewlineAllowComment,
-					DiscardedWhitespaceNewlineComments,
-				),
-				Sequence(
-					DiscardedWhitespaceNewlineComments,
-					charSquigClose,
-				),
-			)),
-		)
-
-		elseIfParser := Optional(Sequence(
-			FuncAsAny(DiscardedWhitespaceNewlineComments),
-			FuncAsAny(Term("else if")),
-			FuncAsAny(SpacesAndTabs),
-			FuncAsAny(MustBe(queryParser(pCtx))),
-			FuncAsAny(DiscardedWhitespaceNewlineComments),
-			FuncAsAny(DelimitedPattern(
-				Sequence(
-					charSquigOpen,
-					DiscardedWhitespaceNewlineComments,
-				),
-				mappingStatement(pCtx, true, nil),
-				Sequence(
-					Discard(SpacesAndTabs),
-					NewlineAllowComment,
-					DiscardedWhitespaceNewlineComments,
-				),
-				Sequence(
-					DiscardedWhitespaceNewlineComments,
-					charSquigClose,
-				),
-			)),
-		))
-
-		elseParser := Optional(Sequence(
-			FuncAsAny(DiscardedWhitespaceNewlineComments),
-			FuncAsAny(Term("else")),
-			FuncAsAny(DiscardedWhitespaceNewlineComments),
-			FuncAsAny(DelimitedPattern(
-				Sequence(
-					charSquigOpen,
-					DiscardedWhitespaceNewlineComments,
-				),
-				mappingStatement(pCtx, true, nil),
-				Sequence(
-					Discard(SpacesAndTabs),
-					NewlineAllowComment,
-					DiscardedWhitespaceNewlineComments,
-				),
-				Sequence(
-					DiscardedWhitespaceNewlineComments,
-					charSquigClose,
-				),
-			)),
-		))
+		if len(input) < 2 || input[0] != 'i' || input[1] != 'f' {
+			return Fail[mapping.Statement](newStaticError(input, expectedAssignment), input)
+		}
 
 		res := ifParser(input)
 		if res.Err != nil {

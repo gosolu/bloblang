@@ -77,24 +77,21 @@ func (g *Container) S(hierarchy ...string) *Container {
 	return g.Search(hierarchy...)
 }
 
-// Search resolves a path of keys and array indices against the container.
-// It returns nil if any path segment does not exist. A present key whose value
-// is nil returns a non-nil Container wrapping nil.
-func (g *Container) Search(hierarchy ...string) *Container {
-	if g == nil {
-		return nil
-	}
+// SearchRaw resolves a path of keys and array indices against root without
+// allocating a Container wrapper. It returns (val, true) if the path exists
+// (even if val is nil), or (nil, false) if any segment does not exist.
+func SearchRaw(root any, hierarchy ...string) (any, bool) {
 	if len(hierarchy) == 0 {
-		return g
+		return root, true
 	}
 
-	obj := g.object
+	obj := root
 	for i, seg := range hierarchy {
 		switch cur := obj.(type) {
 		case map[string]any:
 			val, ok := cur[seg]
 			if !ok {
-				return nil
+				return nil, false
 			}
 			obj = val
 		case []any:
@@ -105,32 +102,174 @@ func (g *Container) Search(hierarchy ...string) *Container {
 				} else {
 					res = make([]any, 0, len(cur))
 					for _, elem := range cur {
-						sub := Wrap(elem).Search(hierarchy[i+1:]...)
-						if sub != nil {
-							res = append(res, sub.Data())
+						if sub, ok := SearchRaw(elem, hierarchy[i+1:]...); ok {
+							res = append(res, sub)
 						}
 					}
 				}
 				if len(res) == 0 {
-					return nil
+					return nil, false
 				}
-				return &Container{object: res}
+				return res, true
 			}
 			idx, err := strconv.Atoi(seg)
 			if err != nil || idx < 0 || idx >= len(cur) {
-				return nil
+				return nil, false
 			}
 			obj = cur[idx]
 		default:
-			return nil
+			return nil, false
 		}
+	}
+	return obj, true
+}
+
+// Search resolves a path of keys and array indices against the container.
+// It returns nil if any path segment does not exist. A present key whose value
+// is nil returns a non-nil Container wrapping nil.
+func (g *Container) Search(hierarchy ...string) *Container {
+	if g == nil {
+		return nil
+	}
+	if len(hierarchy) == 0 {
+		return g
+	}
+	obj, ok := SearchRaw(g.object, hierarchy...)
+	if !ok {
+		return nil
 	}
 	return &Container{object: obj}
 }
 
 // Exists reports whether the target path exists in the container (even if its value is nil).
 func (g *Container) Exists(hierarchy ...string) bool {
-	return g.Search(hierarchy...) != nil
+	if g == nil {
+		return false
+	}
+	_, ok := SearchRaw(g.object, hierarchy...)
+	return ok
+}
+
+// SetRaw assigns value at the specified path on root, creating intermediate
+// objects as needed, and returns the (possibly newly created) root value.
+// A "-" segment on an existing nested array appends a new element.
+func SetRaw(root any, value any, hierarchy ...string) (any, error) {
+	if len(hierarchy) == 0 {
+		return value, nil
+	}
+	if root == nil {
+		root = map[string]any{}
+	}
+	if len(hierarchy) == 1 {
+		if m, ok := root.(map[string]any); ok {
+			m[hierarchy[0]] = value
+			return root, nil
+		}
+	}
+
+	const (
+		parentNone = iota
+		parentMap
+		parentSlice
+	)
+	var (
+		pKind  int
+		pMap   map[string]any
+		pKey   string
+		pSlice []any
+		pIdx   int
+	)
+
+	cur := root
+	for i, seg := range hierarchy {
+		isLast := i == len(hierarchy)-1
+
+		switch node := cur.(type) {
+		case map[string]any:
+			if isLast {
+				node[seg] = value
+				return root, nil
+			}
+			next, exists := node[seg]
+			if !exists || next == nil {
+				child := map[string]any{}
+				node[seg] = child
+				next = child
+			} else {
+				switch next.(type) {
+				case map[string]any, []any:
+				default:
+					return root, ErrPathCollision
+				}
+			}
+			pKind = parentMap
+			pMap = node
+			pKey = seg
+			cur = next
+
+		case []any:
+			if seg == "-" {
+				if pKind == parentNone {
+					return root, ErrRootArrayAppend
+				}
+				if isLast {
+					updated := append(node, value)
+					if pKind == parentMap {
+						pMap[pKey] = updated
+					} else {
+						pSlice[pIdx] = updated
+					}
+					return root, nil
+				}
+				child := map[string]any{}
+				idx := len(node)
+				updated := append(node, child)
+				if pKind == parentMap {
+					pMap[pKey] = updated
+				} else {
+					pSlice[pIdx] = updated
+				}
+				pKind = parentSlice
+				pSlice = updated
+				pIdx = idx
+				cur = child
+				continue
+			}
+
+			idx, err := strconv.Atoi(seg)
+			if err != nil {
+				return root, fmt.Errorf("failed to resolve path segment '%v': found array but segment value '%v' could not be parsed into array index: %v", i, seg, err)
+			}
+			if idx < 0 {
+				return root, fmt.Errorf("failed to resolve path segment '%v': found array but index '%v' is invalid", i, seg)
+			}
+			if idx >= len(node) {
+				return root, fmt.Errorf("failed to resolve path segment '%v': found array but index '%v' exceeded target array size of '%v'", i, seg, len(node))
+			}
+			if isLast {
+				node[idx] = value
+				return root, nil
+			}
+			next := node[idx]
+			if next == nil {
+				return root, fmt.Errorf("failed to resolve path segment '%v': field '%v' was not found", i, seg)
+			}
+			switch next.(type) {
+			case map[string]any, []any:
+			default:
+				return root, ErrPathCollision
+			}
+			pKind = parentSlice
+			pSlice = node
+			pIdx = idx
+			cur = next
+
+		default:
+			return root, ErrPathCollision
+		}
+	}
+
+	return root, nil
 }
 
 // Set assigns value at the specified path, creating intermediate objects as needed.
@@ -146,127 +285,69 @@ func (g *Container) Set(value any, hierarchy ...string) (*Container, error) {
 	if g.object == nil {
 		g.object = map[string]any{}
 	}
-
-	cur := g.object
-	var updateParent func(any)
-
-	for i, seg := range hierarchy {
-		isLast := i == len(hierarchy)-1
-
-		switch node := cur.(type) {
-		case map[string]any:
-			if isLast {
-				node[seg] = value
-				return &Container{object: value}, nil
-			}
-			next, exists := node[seg]
-			if !exists || next == nil {
-				child := map[string]any{}
-				node[seg] = child
-				next = child
-			} else {
-				switch next.(type) {
-				case map[string]any, []any:
-				default:
-					return nil, ErrPathCollision
-				}
-			}
-			key := seg
-			m := node
-			updateParent = func(v any) { m[key] = v }
-			cur = next
-
-		case []any:
-			if seg == "-" {
-				if updateParent == nil {
-					return nil, ErrRootArrayAppend
-				}
-				if isLast {
-					updated := append(node, value)
-					updateParent(updated)
-					return &Container{object: value}, nil
-				}
-				child := map[string]any{}
-				idx := len(node)
-				updated := append(node, child)
-				updateParent(updated)
-				s := updated
-				updateParent = func(v any) { s[idx] = v }
-				cur = child
-				continue
-			}
-
-			idx, err := strconv.Atoi(seg)
-			if err != nil {
-				return nil, fmt.Errorf("failed to resolve path segment '%v': found array but segment value '%v' could not be parsed into array index: %v", i, seg, err)
-			}
-			if idx < 0 {
-				return nil, fmt.Errorf("failed to resolve path segment '%v': found array but index '%v' is invalid", i, seg)
-			}
-			if idx >= len(node) {
-				return nil, fmt.Errorf("failed to resolve path segment '%v': found array but index '%v' exceeded target array size of '%v'", i, seg, len(node))
-			}
-			if isLast {
-				node[idx] = value
-				return &Container{object: value}, nil
-			}
-			next := node[idx]
-			if next == nil {
-				return nil, fmt.Errorf("failed to resolve path segment '%v': field '%v' was not found", i, seg)
-			}
-			switch next.(type) {
-			case map[string]any, []any:
-			default:
-				return nil, ErrPathCollision
-			}
-			s := node
-			at := idx
-			updateParent = func(v any) { s[at] = v }
-			cur = next
-
-		default:
-			return nil, ErrPathCollision
-		}
+	newRoot, err := SetRaw(g.object, value, hierarchy...)
+	if err != nil {
+		return nil, err
 	}
-
+	g.object = newRoot
 	return &Container{object: value}, nil
 }
 
-// Delete removes the field or array element at hierarchy.
-func (g *Container) Delete(hierarchy ...string) error {
-	if g == nil || g.object == nil {
-		return ErrNotObj
+// DeleteRaw removes the field or array element at hierarchy from root.
+func DeleteRaw(root any, hierarchy ...string) (any, error) {
+	if root == nil {
+		return root, ErrNotObj
 	}
 	if len(hierarchy) == 0 {
-		return ErrInvalidPath
+		return root, ErrInvalidPath
+	}
+	if len(hierarchy) == 1 {
+		if m, ok := root.(map[string]any); ok {
+			if _, exists := m[hierarchy[0]]; !exists {
+				return root, ErrNotFound
+			}
+			delete(m, hierarchy[0])
+			return root, nil
+		}
 	}
 
-	cur := g.object
-	updateParent := func(v any) { g.object = v }
+	const (
+		parentRoot = iota
+		parentMap
+		parentSlice
+	)
+	var (
+		pKind  int
+		pMap   map[string]any
+		pKey   string
+		pSlice []any
+		pIdx   int
+	)
 
+	cur := root
 	for i := 0; i < len(hierarchy)-1; i++ {
 		seg := hierarchy[i]
 		switch node := cur.(type) {
 		case map[string]any:
 			next, ok := node[seg]
 			if !ok {
-				return ErrNotFound
+				return root, ErrNotFound
 			}
-			key := seg
-			m := node
-			updateParent = func(v any) { m[key] = v }
+			pKind = parentMap
+			pMap = node
+			pKey = seg
 			cur = next
 		case []any:
 			idx, err := strconv.Atoi(seg)
 			if err != nil || idx < 0 || idx >= len(node) {
-				return ErrNotFound
+				return root, ErrNotFound
 			}
-			s := node
-			at := idx
-			updateParent = func(v any) { s[at] = v }
+			pKind = parentSlice
+			pSlice = node
+			pIdx = idx
 			cur = node[idx]
 		default:
-			return ErrNotFound
+			return root, ErrNotFound
 		}
 	}
 
@@ -274,29 +355,49 @@ func (g *Container) Delete(hierarchy ...string) error {
 	switch node := cur.(type) {
 	case map[string]any:
 		if _, ok := node[last]; !ok {
-			return ErrNotFound
+			return root, ErrNotFound
 		}
 		delete(node, last)
-		return nil
+		return root, nil
 	case []any:
 		if len(hierarchy) < 2 {
-			return errors.New("unable to delete array index at root of path")
+			return root, errors.New("unable to delete array index at root of path")
 		}
 		idx, err := strconv.Atoi(last)
 		if err != nil {
-			return fmt.Errorf("failed to parse array index '%v': %v", last, err)
+			return root, fmt.Errorf("failed to parse array index '%v': %v", last, err)
 		}
 		if idx < 0 || idx >= len(node) {
-			return ErrOutOfBounds
+			return root, ErrOutOfBounds
 		}
 		updated := make([]any, 0, len(node)-1)
 		updated = append(updated, node[:idx]...)
 		updated = append(updated, node[idx+1:]...)
-		updateParent(updated)
-		return nil
+		switch pKind {
+		case parentRoot:
+			root = updated
+		case parentMap:
+			pMap[pKey] = updated
+		case parentSlice:
+			pSlice[pIdx] = updated
+		}
+		return root, nil
 	default:
+		return root, ErrNotObj
+	}
+}
+
+// Delete removes the field or array element at hierarchy.
+func (g *Container) Delete(hierarchy ...string) error {
+	if g == nil || g.object == nil {
 		return ErrNotObj
 	}
+	newRoot, err := DeleteRaw(g.object, hierarchy...)
+	if err != nil {
+		return err
+	}
+	g.object = newRoot
+	return nil
 }
 
 // Merge merges source into g. Nested objects are merged recursively; colliding
@@ -349,6 +450,28 @@ func (g *Container) MergeFn(source *Container, collisionFn func(destination, sou
 
 	mergeMaps(destMap, srcMap, collisionFn)
 	return nil
+}
+
+// MergeObjects returns a new map created by cloning base and merging src into
+// it (when src is a map[string]any). Collisions are resolved via collisionFn
+// (or defaultMergeCollision if collisionFn is nil).
+func MergeObjects(base map[string]any, src any, collisionFn func(destination, source any) any) map[string]any {
+	srcMap, srcOK := src.(map[string]any)
+	initCap := len(base)
+	if srcOK {
+		initCap += len(srcMap)
+	}
+	out := make(map[string]any, initCap)
+	for k, v := range base {
+		out[k] = cloneValue(v)
+	}
+	if srcOK && len(srcMap) > 0 {
+		if collisionFn == nil {
+			collisionFn = defaultMergeCollision
+		}
+		mergeMaps(out, srcMap, collisionFn)
+	}
+	return out
 }
 
 func mergeMaps(dest, src map[string]any, collisionFn func(destination, source any) any) {
@@ -404,13 +527,17 @@ func (g *Container) flatten(includeEmpty bool) (map[string]any, error) {
 	if g == nil {
 		return nil, ErrNotObj
 	}
-	switch g.object.(type) {
-	case map[string]any, []any:
+	var initCap int
+	switch cur := g.object.(type) {
+	case map[string]any:
+		initCap = len(cur)
+	case []any:
+		initCap = len(cur)
 	default:
 		return nil, ErrNotObj
 	}
 
-	out := map[string]any{}
+	out := make(map[string]any, initCap)
 	flattenInto(g.object, "", includeEmpty, out)
 	return out, nil
 }

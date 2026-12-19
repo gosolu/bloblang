@@ -51,8 +51,8 @@ func (f *fieldFunction) Exec(ctx FunctionContext) (any, error) {
 		}
 		target = *ctx.NewValue
 	} else if f.namedContext == "" {
-		v := ctx.Value()
-		if v == nil {
+		var ok bool
+		if target, ok = ctx.ValueRaw(); !ok {
 			var fieldName string
 			if len(f.path) > 0 {
 				fieldName = SliceToDotPath(f.path...)
@@ -61,7 +61,6 @@ func (f *fieldFunction) Exec(ctx FunctionContext) (any, error) {
 				FieldName: fieldName,
 			}
 		}
-		target = *v
 	} else {
 		var ok bool
 		if target, ok = ctx.NamedValue(f.namedContext); !ok {
@@ -71,7 +70,13 @@ func (f *fieldFunction) Exec(ctx FunctionContext) (any, error) {
 	if len(f.path) == 0 {
 		return target, nil
 	}
-	return gabs.Wrap(target).S(f.path...).Data(), nil
+	if len(f.path) == 1 {
+		if m, ok := target.(map[string]any); ok {
+			return m[f.path[0]], nil
+		}
+	}
+	val, _ := gabs.SearchRaw(target, f.path...)
+	return val, nil
 }
 
 func (f *fieldFunction) QueryTargets(ctx TargetsContext) (TargetsContext, []TargetPath) {

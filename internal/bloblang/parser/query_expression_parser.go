@@ -9,7 +9,14 @@ import (
 	"github.com/gosolu/bloblang/internal/value"
 )
 
-func matchCaseParser(pCtx Context) Func[query.MatchCase] {
+var (
+	expectedMatch    = []string{"match"}[:1:1]
+	expectedIf       = []string{"if"}[:1:1]
+	expectedFunction = []string{"function"}[:1:1]
+	expectedCtxName  = []string{"context name"}[:1:1]
+)
+
+func matchCaseParserWithQuery(qParser Func[query.Function]) Func[query.MatchCase] {
 	ignoreToFn := ZeroedFuncAs[string, query.Function]
 
 	p := Sequence(
@@ -24,7 +31,7 @@ func matchCaseParser(pCtx Context) Func[query.MatchCase] {
 			)),
 			TakeOnly(0, Sequence(
 				Expect(
-					queryParser(pCtx),
+					qParser,
 					"match case",
 				),
 				ignoreToFn(Optional(SpacesAndTabs)),
@@ -32,7 +39,7 @@ func matchCaseParser(pCtx Context) Func[query.MatchCase] {
 			)),
 		),
 		ignoreToFn(Optional(SpacesAndTabs)),
-		queryParser(pCtx),
+		qParser,
 	)
 
 	return func(input []rune) Result[query.MatchCase] {
@@ -47,11 +54,11 @@ func matchCaseParser(pCtx Context) Func[query.MatchCase] {
 			caseFn = query.NewLiteralFunction("", true)
 		} else if lit, isLiteral := p.(*query.Literal); isLiteral {
 			caseFn = query.ClosureFunction("case statement", func(ctx query.FunctionContext) (any, error) {
-				v := ctx.Value()
-				if v == nil {
+				v, ok := ctx.ValueRaw()
+				if !ok {
 					return false, nil
 				}
-				return value.ICompare(*v, lit.Value), nil
+				return value.ICompare(v, lit.Value), nil
 			}, nil)
 		} else {
 			caseFn = p
@@ -65,34 +72,42 @@ func matchCaseParser(pCtx Context) Func[query.MatchCase] {
 }
 
 func matchExpressionParser(pCtx Context) Func[query.Function] {
-	return func(input []rune) Result[query.Function] {
-		res := Sequence(
-			FuncAsAny(Term("match")),
-			FuncAsAny(SpacesAndTabs),
-			FuncAsAny(Optional(queryParser(pCtx))),
-			FuncAsAny(DiscardedWhitespaceNewlineComments),
-			FuncAsAny(MustBe(
-				DelimitedPattern(
-					Sequence(
-						charSquigOpen,
-						DiscardedWhitespaceNewlineComments,
-					),
-					matchCaseParser(pCtx),
-					Sequence(
-						Discard(SpacesAndTabs),
-						OneOf(
-							charComma,
-							NewlineAllowComment,
-						),
-						DiscardedWhitespaceNewlineComments,
-					),
-					Sequence(
-						DiscardedWhitespaceNewlineComments,
-						charSquigClose,
-					),
+	return matchExpressionParserWithQuery(queryParser(pCtx))
+}
+
+func matchExpressionParserWithQuery(qParser Func[query.Function]) Func[query.Function] {
+	pattern := Sequence(
+		FuncAsAny(Term("match")),
+		FuncAsAny(SpacesAndTabs),
+		FuncAsAny(Optional(qParser)),
+		FuncAsAny(DiscardedWhitespaceNewlineComments),
+		FuncAsAny(MustBe(
+			DelimitedPattern(
+				Sequence(
+					charSquigOpen,
+					DiscardedWhitespaceNewlineComments,
 				),
-			)),
-		)(input)
+				matchCaseParserWithQuery(qParser),
+				Sequence(
+					Discard(SpacesAndTabs),
+					OneOf(
+						charComma,
+						NewlineAllowComment,
+					),
+					DiscardedWhitespaceNewlineComments,
+				),
+				Sequence(
+					DiscardedWhitespaceNewlineComments,
+					charSquigClose,
+				),
+			),
+		)),
+	)
+	return func(input []rune) Result[query.Function] {
+		if len(input) < 5 || input[0] != 'm' || input[1] != 'a' || input[2] != 't' || input[3] != 'c' || input[4] != 'h' {
+			return Fail[query.Function](newStaticError(input, expectedMatch), input)
+		}
+		res := pattern(input)
 		if res.Err != nil {
 			return Fail[query.Function](res.Err, input)
 		}
@@ -109,42 +124,50 @@ func matchExpressionParser(pCtx Context) Func[query.Function] {
 var strToQuery = ZeroedFuncAs[string, query.Function]
 
 func ifExpressionParser(pCtx Context) Func[query.Function] {
+	return ifExpressionParserWithQuery(queryParser(pCtx))
+}
+
+func ifExpressionParserWithQuery(qParser Func[query.Function]) Func[query.Function] {
+	ifParser := Sequence(
+		strToQuery(Term("if")),
+		strToQuery(SpacesAndTabs),
+		MustBe(qParser),
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		strToQuery(MustBe(charSquigOpen)),
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		MustBe(qParser),
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		strToQuery(MustBe(charSquigClose)),
+	)
+
+	elseIfParser := Optional(Sequence(
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		strToQuery(Term("else if")),
+		strToQuery(SpacesAndTabs),
+		MustBe(qParser),
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		strToQuery(MustBe(charSquigOpen)),
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		MustBe(qParser),
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		strToQuery(MustBe(charSquigClose)),
+	))
+
+	elseParser := Optional(Sequence(
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		strToQuery(Term("else")),
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		strToQuery(MustBe(charSquigOpen)),
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		MustBe(qParser),
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		strToQuery(MustBe(charSquigClose)),
+	))
+
 	return func(input []rune) Result[query.Function] {
-		ifParser := Sequence(
-			strToQuery(Term("if")),
-			strToQuery(SpacesAndTabs),
-			MustBe(queryParser(pCtx)),
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			strToQuery(MustBe(charSquigOpen)),
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			MustBe(queryParser(pCtx)),
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			strToQuery(MustBe(charSquigClose)),
-		)
-
-		elseIfParser := Optional(Sequence(
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			strToQuery(Term("else if")),
-			strToQuery(SpacesAndTabs),
-			MustBe(queryParser(pCtx)),
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			strToQuery(MustBe(charSquigOpen)),
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			MustBe(queryParser(pCtx)),
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			strToQuery(MustBe(charSquigClose)),
-		))
-
-		elseParser := Optional(Sequence(
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			strToQuery(Term("else")),
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			strToQuery(MustBe(charSquigOpen)),
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			MustBe(queryParser(pCtx)),
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			strToQuery(MustBe(charSquigClose)),
-		))
+		if len(input) < 2 || input[0] != 'i' || input[1] != 'f' {
+			return Fail[query.Function](newStaticError(input, expectedIf), input)
+		}
 
 		res := ifParser(input)
 		if res.Err != nil {
@@ -186,17 +209,25 @@ func ifExpressionParser(pCtx Context) Func[query.Function] {
 }
 
 func bracketsExpressionParser(pCtx Context) Func[query.Function] {
+	return bracketsExpressionParserWithQuery(queryParser(pCtx))
+}
+
+func bracketsExpressionParserWithQuery(qParser Func[query.Function]) Func[query.Function] {
+	pattern := Sequence(
+		strToQuery(Expect(
+			charBracketOpen,
+			"function",
+		)),
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		qParser,
+		strToQuery(DiscardedWhitespaceNewlineComments),
+		strToQuery(MustBe(Expect(charBracketClose, "closing bracket"))),
+	)
 	return func(input []rune) Result[query.Function] {
-		res := Sequence(
-			strToQuery(Expect(
-				charBracketOpen,
-				"function",
-			)),
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			queryParser(pCtx),
-			strToQuery(DiscardedWhitespaceNewlineComments),
-			strToQuery(MustBe(Expect(charBracketClose, "closing bracket"))),
-		)(input)
+		if len(input) == 0 || input[0] != '(' {
+			return Fail[query.Function](newStaticError(input, expectedFunction), input)
+		}
+		res := pattern(input)
 		if res.Err != nil {
 			return Fail[query.Function](res.Err, input)
 		}
@@ -204,38 +235,48 @@ func bracketsExpressionParser(pCtx Context) Func[query.Function] {
 	}
 }
 
-var contextNameParser = Expect(
-	JoinStringPayloads(
-		UntilFail(
-			OneOf(
-				InRange('a', 'z'),
-				InRange('A', 'Z'),
-				InRange('0', '9'),
-				charUnderscore,
-			),
-		),
-	),
-	"context name",
-)
+var contextNameParser = identParser(expectedCtxName)
+
+func parseLambdaPrefix(input []rune) (string, []rune, *Error) {
+	n := identRunesLen(input)
+	if n == 0 {
+		return "", input, newStaticError(input, expectedFunction)
+	}
+	rem := input[n:]
+	i := 0
+	for i < len(rem) && (rem[i] == ' ' || rem[i] == '\t') {
+		i++
+	}
+	if i == 0 {
+		return "", input, newStaticError(rem, expectedFunction)
+	}
+	rem = rem[i:]
+	if len(rem) < 2 || rem[0] != '-' || rem[1] != '>' {
+		return "", input, newStaticError(rem, expectedFunction)
+	}
+	rem = rem[2:]
+	j := 0
+	for j < len(rem) && (rem[j] == ' ' || rem[j] == '\t') {
+		j++
+	}
+	if j == 0 {
+		return "", input, newStaticError(rem, expectedFunction)
+	}
+	return string(input[:n]), rem[j:], nil
+}
 
 func lambdaExpressionParser(pCtx Context) Func[query.Function] {
-	nameParser := Expect(
-		TakeOnly(0, Sequence(
-			contextNameParser,
-			SpacesAndTabs,
-			Term("->"),
-			SpacesAndTabs,
-		)),
-		"function",
-	)
+	return lambdaExpressionParserWithQuery(pCtx, queryParser(pCtx))
+}
 
+func lambdaExpressionParserWithQuery(pCtx Context, qParser Func[query.Function]) Func[query.Function] {
 	return func(input []rune) Result[query.Function] {
-		res := nameParser(input)
-		if res.Err != nil {
-			return Fail[query.Function](res.Err, input)
+		name, rem, pErr := parseLambdaPrefix(input)
+		if pErr != nil {
+			return Fail[query.Function](pErr, input)
 		}
 
-		name := res.Payload
+		bodyParser := qParser
 		if name != "_" {
 			if pCtx.HasNamedContext(name) {
 				return Fail[query.Function](
@@ -243,16 +284,13 @@ func lambdaExpressionParser(pCtx Context) Func[query.Function] {
 					input,
 				)
 			}
-			if _, exists := map[string]struct{}{
-				"root": {},
-				"this": {},
-			}[name]; exists {
+			if name == "root" || name == "this" {
 				return Fail[query.Function](NewFatalError(input, fmt.Errorf("context label `%v` is not allowed", name)), input)
 			}
-			pCtx = pCtx.WithNamedContext(name)
+			bodyParser = queryParser(pCtx.WithNamedContext(name))
 		}
 
-		queryRes := MustBe(queryParser(pCtx))(res.Remaining)
+		queryRes := MustBe(bodyParser)(rem)
 		if queryRes.Err != nil {
 			return queryRes
 		}

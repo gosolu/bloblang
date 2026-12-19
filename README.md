@@ -298,6 +298,17 @@ exe, err := env.Parse(`root.msg = greet(name: this.user).exclaim()`)
 
 ---
 
+## Performance
+
+The parser and execution engine are heavily optimized for low latency and minimal heap allocations while preserving full upstream Bloblang syntax and semantics:
+
+- **Parsing:** ~27×–50× faster with ~98% fewer allocations (e.g., complex mappings parse in ~26 µs vs ~815 µs).
+- **Execution:** ~1.2×–5.5× faster across field traversal, assignments, arithmetic, collection pipelines (`map_each`, `filter`, `all`, `sort_by`), object merges, and timestamp formatting, with 60%–99% fewer allocations on hot paths.
+
+See [PERFORMANCE.md](./PERFORMANCE.md) for full benchmark results and implementation details.
+
+---
+
 ## Notes
 
 Compared to the [Redpanda Bloblang reference](https://docs.redpanda.com/redpanda-connect/guides/bloblang/about/):
